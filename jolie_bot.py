@@ -39,6 +39,9 @@ MAX_PENDING = 20
 MAX_CARDS = 150  # so viele offene Karten bekommt Jolie zu sehen
 MORNING, AFTERNOON = 8, 16
 WHISPER_MODEL = os.environ.get("WHISPER_MODEL", "large-v3-turbo")  # Spracherkennung auf dem GitHub-Rechner, ohne Google
+# Sunnys Auswahl zum Start, als Pruefsummen der Board-Namen (dieses Repo ist oeffentlich). Aendern geht in Telegram mit /auswahl.
+FIRST_BOARDS = {"6efbfb1bedaf", "87919b053d01", "051bac490f1d",
+                "693d7125aa1f", "9a62bcb7238f", "3ce82237546c"}
 CATCH_UP = 3  # verpasstes Briefing wird bis zu 3 Stunden nachgeholt
 
 SYSTEM = """Du bist Jolie, Sunnys persoenliche Assistentin und rechte Hand. Ihr schreibt hier per Telegram, meist unterwegs.
@@ -153,7 +156,7 @@ def send(text, buttons=None):
 _boards = (0, [])
 
 
-def boards():
+def all_boards():
     """Alle Boards, die der Trello-Zugang sieht, mit ihren Listen. Franny's To-Do's steht vorn. Eine Minute zwischengespeichert."""
     global _boards
     if time.time() - _boards[0] > 60:
@@ -162,6 +165,19 @@ def boards():
         _boards = (time.time(), [{"id": b["id"], "name": b["name"], "url": b.get("shortUrl", ""), "listen": {x["id"]: x["name"] for x in b.get("lists", [])}}
                                  for b in found])
     return _boards[1]
+
+
+def chosen():
+    """IDs der Boards, die Sunny fuer Jolie freigegeben hat. Franny's To-Do's ist immer dabei."""
+    state = get_state()
+    if "boards" not in state:
+        state["boards"] = [b["id"] for b in all_boards() if hashlib.sha256(b["name"].encode()).hexdigest()[:12] in FIRST_BOARDS]
+    return {bot.TRELLO_BOARD, *state["boards"]}
+
+
+def boards():
+    ids = chosen()
+    return [b for b in all_boards() if b["id"] in ids]
 
 
 def board_lists():
@@ -360,6 +376,20 @@ def offer(pid, plans):
          [[{"text": "✅ Ja, machen", "callback_data": f"J:{pid}"}, {"text": "❌ Nein", "callback_data": f"N:{pid}"}]])
 
 
+def choice_buttons():
+    ids = chosen()
+    return [[{"text": ("✅ " if b["id"] in ids else "▫️ ") + b["name"][:55], "callback_data": f"A:{b['id']}"}]
+            for b in all_boards()[:40] if b["id"] != bot.TRELLO_BOARD]
+
+
+def toggle_board(board_id, message_id):
+    ids = chosen() - {bot.TRELLO_BOARD}
+    get_state()["boards"] = sorted(ids ^ {board_id})
+    save_state()
+    requests.post(f"{bot.TG}/editMessageReplyMarkup", json={"chat_id": SUNNY_ID, "message_id": message_id,
+                                                          "reply_markup": {"inline_keyboard": choice_buttons()}}, timeout=30)
+
+
 def ask_board(pid, plans):
     """Zeigt alle Boards als Tasten fuer die erste Karte ohne Board. 24 Zeichen Board-ID passen in callback_data (max. 64)."""
     card = next(p for p in plans if p["do"] == "ASK")
@@ -402,7 +432,7 @@ def handle(msg):
         send("Hey Sunny! 🎀 Ich bin's, Jolie.\n\nSprich mir einfach rein oder schreib mir.\n\n"
              "• Ich lese euer Trello-Board und bereite Karten vor\n• Geändert wird erst, wenn du ✅ Ja tippst\n"
              "• Um 8 und 16 Uhr kommt dein Briefing\n\n"
-             "/briefing: jetzt ein Briefing\n/offen: was auf dein Ja wartet\n/notizen: was ich mir gemerkt habe\n/boards: welche Trello-Boards ich sehe\n/neu: unser Gespräch vergessen")
+             "/briefing: jetzt ein Briefing\n/offen: was auf dein Ja wartet\n/notizen: was ich mir gemerkt habe\n/boards: welche Trello-Boards ich sehe\n/auswahl: Boards für mich an- und abwählen\n/neu: unser Gespräch vergessen")
         return
     if cmd == "/briefing":
         send(briefing(datetime.now(bot.TZ)))
@@ -419,6 +449,9 @@ def handle(msg):
         return
     if cmd == "/boards":  # zeigt, welche Boards der Trello-Zugang ueberhaupt sieht
         send("🗂 Diese Boards sehe ich:\n" + "\n".join(f"• {b['name']}\n  {b['url']}" for b in boards()))
+        return
+    if cmd == "/auswahl":
+        send("🗂 Mit welchen Boards soll ich arbeiten? Zum Ändern antippen.", choice_buttons())
         return
     if cmd == "/neu":
         state["history"] = []
@@ -487,6 +520,9 @@ def handle_callback(cb):
         return
     requests.post(f"{bot.TG}/answerCallbackQuery", json={"callback_query_id": cb["id"]}, timeout=30)
     kind, _, pid = (cb.get("data") or "").partition(":")
+    if kind == "A":
+        toggle_board(pid, msg["message_id"])
+        return
     if kind == "B":
         pid, _, board_id = pid.partition(":")
         pick_board(pid, board_id, msg["message_id"])
