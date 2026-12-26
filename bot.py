@@ -48,6 +48,7 @@ EVENING = int(os.environ.get("EVENING_HOUR", "18"))  # Abend-Check (und "am Vora
 SNOOZE_AFTERNOON = 15  # Taste "Heute 15 Uhr"
 SNOOZE_EVENING = 17  # Taste "Heute 17 Uhr"
 SNOOZE_MORNING = 8  # Taste "Morgen 8 Uhr"
+MORNING = int(os.environ.get("MORNING_HOUR", "8"))  # Morgen-Erinnerung pro Person um 8 Uhr
 MAX_LINES = 15  # so viele Zeilen pro Abschnitt, sonst "... und X weitere"
 
 # Wer ist wer: Trello-Mitglieds-ID (aus dem Board). Die Telegram-IDs kommen aus TELEGRAM_USERS.
@@ -257,11 +258,12 @@ def transcribe(file_id, mime=None):
 
 
 # --- Text -> To-Dos (Claude) ---------------------------------------------------
-def sort_todos(text):
+def sort_todos(text, sender):
     now = datetime.now(TZ)
     system = (
         "Du sortierst gesprochene oder getippte To-Dos fuer Sunny und Franz, die eine gemeinsame Gruppe nutzen.\n"
         f"Heute ist {now:%A, %d.%m.%Y}, {now:%H:%M} Uhr (Zeitzone {TZ.key}).\n"
+        f"Die Nachricht schreibt {sender}.\n"
         "Regeln:\n"
         "- Nur echte Aufgaben anlegen. Smalltalk, Fragen, Reaktionen ('ok', 'danke', 'haha') und Gespraeche "
         "zwischen den beiden sind KEINE To-Dos: dann ist die Liste leer.\n"
@@ -273,6 +275,7 @@ def sort_todos(text):
         "'am Vortag' = 1440), oder \"abend\" fuer 'am Vorabend' / 'abends vorher'. "
         "Bei Termin ohne Angabe 0 (= zum Termin). Ohne Termin null.\n"
         "- notes: nur Zusatzdetails, die nicht in den Titel passen, sonst leer.\n"
+        "- wer: fuer wen die Aufgabe ist, aber NUR wenn die Nachricht es sagt ('fuer Franz', 'Franz soll ...', 'fuer Sunny', 'fuer uns beide' = beide). Sonst null (= der Absender selbst, auch bei 'ich' und 'mir').\n"
         "- Erfinde nichts."
     )
     tool = {
@@ -290,6 +293,7 @@ def sort_todos(text):
                             "due": {"type": ["string", "null"]},
                             "remind": {"type": ["integer", "string", "null"]},
                             "notes": {"type": "string"},
+                            "wer": {"type": ["string", "null"], "enum": ["sunny", "franz", "beide", None]},
                         },
                         "required": ["title", "due", "remind"],
                     },
@@ -325,7 +329,9 @@ def open_list():
         return "🎉 Nichts offen!"
     out = []
     for key in list(PEOPLE) + [None]:
-        mine = [c for c in cards if (PERSON_BY_TRELLO.get((c.get("idMembers") or [None])[0]) == key)]
+        # Karten fuer beide stehen bei beiden; ohne bekannte Person unter "Ohne Verantwortlichen"
+        mine = [c for c in cards if (key in {PERSON_BY_TRELLO.get(m) for m in c.get("idMembers", [])} if key
+                                     else not any(m in PERSON_BY_TRELLO for m in c.get("idMembers", [])))]
         if not mine:
             continue
         out.append(f"{PEOPLE[key]['emoji']} {PEOPLE[key]['name']}" if key else "👤 Ohne Verantwortlichen")
@@ -381,9 +387,11 @@ def handle(msg):
     if not text or cmd:
         return
 
-    found = sort_todos(text)
-    if not found:
-        print("Kein To-Do erkannt - bleibe still.", flush=True)  # in der Gruppe wird auch normal geredet
+    found = sort_todos(text, PEOPLE[person]["name"])
+    if not found:  # in dieser Gruppe stehen nur Aufgaben - also Bescheid sagen, wenn keine erkannt wurde
+        tg_send(chat_id, "🤔 Ich habe keine Aufgabe erkannt. Schreib sie mir bitte nochmal anders, "
+                         "z. B. 'Wasser kaufen am Dienstag' oder 'Für Franz: Angebot schreiben bis Freitag 14 Uhr'.",
+                reply_to=reply_to)
         return
     state = get_state()  # vorher laden: scheitert das, wird noch keine Karte angelegt
     lines = []
@@ -396,13 +404,14 @@ def handle(msg):
             due_utc = utc_iso(due_local(due)) if due else None
         except ValueError:
             due_utc = due = None  # unbrauchbares Datum: Karte ohne Termin
+        owners = list(PEOPLE) if t.get("wer") == "beide" else [t["wer"] if t.get("wer") in PEOPLE else person]
         card = trello("POST", "/cards", idList=LIST_NEW, name=t["title"], pos="bottom",
-                      idMembers=PEOPLE[person]["trello"], **({"due": due_utc} if due_utc else {}),
+                      idMembers=",".join(PEOPLE[o]["trello"] for o in owners), **({"due": due_utc} if due_utc else {}),
                       **({"desc": t["notes"]} if t.get("notes") else {}))
         if card.get("due"):
             state["cards"][card["id"]] = {"due": card["due"], "remindAt": remind_at_of(due, remind), "reminded": False}
         lines.append(f"✅ {t['title']}" + (f" (⏰ {fmt_due(card['due'])})" if card.get("due") else "")
-                     + f"\n    → {PEOPLE[person]['emoji']} {PEOPLE[person]['name']} · 💡 To-Do's Franny")
+                     + f"\n    → {' '.join(PEOPLE[o]['emoji'] + ' ' + PEOPLE[o]['name'] for o in owners)} · 💡 To-Do's Franny")
     try:
         save_state()
     except Exception as e:  # Karten sind angelegt; ohne Gedaechtnis erinnert der Bot dann zum Termin
@@ -492,6 +501,39 @@ def check_reminders():
         save_state()
 
 
+def morning_check():
+    """Jeden Morgen ab 8 Uhr (bis 12 Uhr) einmal: fuer Sunny und fuer Franz getrennt, was ueberfaellig ist und heute ansteht."""
+    if not TG_CHAT:
+        return
+    now = datetime.now(TZ)
+    if not MORNING <= now.hour < 12:
+        return
+    state = get_state()
+    today = f"{now:%Y-%m-%d}"
+    if state.get("morning") == today:
+        return
+    cards = sorted((c for c in board_cards() if is_active(c) and c.get("due")), key=lambda c: c["due"])
+    when = lambda c: parse_iso(c["due"]).astimezone(TZ)  # noqa: E731
+    ok = True
+    for key, p in PEOPLE.items():
+        mine = [c for c in cards if p["trello"] in c.get("idMembers", [])]
+        overdue = [c for c in mine if when(c) < now and when(c).date() < now.date()]
+        today_ = [c for c in mine if when(c).date() == now.date()]
+        if not overdue and not today_:
+            continue  # nichts los: keine Nachricht
+        lines = [f"☀️ Guten Morgen, {p['name']} {p['emoji']}!"]
+        for label, items, fmt in (("⚠️ Überfällig", overdue, "%d.%m. %H:%M"), ("📌 Heute", today_, "%H:%M")):
+            if items:
+                lines.append(f"\n{label}")
+                lines += [f"  • {c['name']} ⏰ {when(c):{fmt}}" for c in items[:MAX_LINES]]
+                if len(items) > MAX_LINES:
+                    lines.append(f"  … und {len(items) - MAX_LINES} weitere")
+        ok = tg_send(TG_CHAT, "\n".join(lines)).get("ok") and ok
+    if ok:
+        state["morning"] = today
+        save_state()
+
+
 def evening_check():
     """Jeden Abend ab 18 Uhr einmal: Was ist ueberfaellig, was steht heute noch und morgen an?"""
     if not TG_CHAT:
@@ -572,6 +614,7 @@ def main():
             continue  # weitere Nachrichten abholen
         try:
             check_reminders()
+            morning_check()
             evening_check()
         except Exception as e:
             print("Erinnerungs-Fehler:", repr(e), flush=True)
