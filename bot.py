@@ -160,7 +160,7 @@ def is_active(card):
 
 def who(card):
     ps = [PEOPLE[PERSON_BY_TRELLO[m]] for m in card.get("idMembers", []) if m in PERSON_BY_TRELLO]
-    return " ".join(f"{p['emoji']} {p['name']}" for p in ps) or "👤 niemand"
+    return " & ".join(f"{p['emoji']} {p['name']}" for p in ps) or "ihr zwei"
 
 
 def who_emoji(card):
@@ -326,7 +326,7 @@ def sort_todos(text, sender):
 def open_list():
     cards = [c for c in board_cards() if is_active(c) and (c.get("due") or c["idList"] == LIST_NEW)]
     if not cards:
-        return "🎉 Nichts offen!"
+        return "🎉 Nichts offen – ihr seid komplett durch!"
     out = []
     for key in list(PEOPLE) + [None]:
         # Karten fuer beide stehen bei beiden; ohne bekannte Person unter "Ohne Verantwortlichen"
@@ -352,25 +352,26 @@ def handle(msg):
     cmd = text.split()[0].split("@")[0].lower() if text.startswith("/") else ""
 
     if cmd == "/id":  # Hilfe bei der Einrichtung: zeigt die Zahlen, die in die Secrets gehoeren
-        tg_send(chat_id, f"Deine Telegram-ID: {uid}\nChat-ID: {chat_id}", reply_to=msg.get("message_id"))
+        tg_send(chat_id, f"Hier, deine Daten 😎\nTelegram-ID: {uid}\nChat-ID: {chat_id}", reply_to=msg.get("message_id"))
         return
     if not TG_CHAT:
-        tg_send(chat_id, f"Hallo! Die Chat-ID dieser Gruppe ist {chat_id}. Trage sie als TELEGRAM_CHAT_ID ein.")
+        tg_send(chat_id, f"Hey! Die Chat-ID dieser Gruppe ist {chat_id}. Trag sie bitte als TELEGRAM_CHAT_ID ein.")
         return
     if chat_id != TG_CHAT:
         return  # Fremde Chats werden ignoriert
     person = TG_USERS.get(uid)
     if not person:
         if cmd:
-            tg_send(chat_id, f"Dich kenne ich noch nicht. Deine Telegram-ID ist {uid} - sie muss in TELEGRAM_USERS stehen.")
+            tg_send(chat_id, f"Dich kenn ich noch nicht 🤷 Deine Telegram-ID ist {uid} – die muss noch in TELEGRAM_USERS rein.")
         return  # Unbekannte schreiben keine Karten
 
     print("Nachricht erhalten:", person, "-", "Sprache" if (msg.get("voice") or msg.get("audio")) else "Text", flush=True)
     reply_to = msg.get("message_id")
     if cmd in ("/start", "/hilfe"):
-        tg_send(chat_id, "Schickt mir eure To-Dos als Text oder Sprachnachricht (z. B. 'Angebot schreiben, bis Freitag "
-                         "14 Uhr, eine Stunde vorher erinnern'). Ich lege eine Karte in Trello an und trage den Absender "
-                         "als Verantwortlichen ein. /offen zeigt alles, was noch offen ist.")
+        tg_send(chat_id, "Moin! 👋 Schreibt oder sprecht mir einfach eure Aufgaben rein, z. B. 'Wasser kaufen am Dienstag' "
+                         "oder 'Für Franz: Angebot schreiben bis Freitag 14 Uhr, eine Stunde vorher erinnern'. "
+                         "Ich mach daraus Trello-Karten und trag den Verantwortlichen ein. "
+                         "Mit /offen siehst du, was noch ansteht.")
         return
     if cmd in ("/offen", "/listen"):
         tg_send(chat_id, open_list())
@@ -380,16 +381,16 @@ def handle(msg):
     if voice:
         text = transcribe(voice["file_id"], voice.get("mime_type"))
         if len(text) < 3 or text.strip(" .!?").lower() in ("", "unknown", "unbekannt", NOT_UNDERSTOOD.lower()):
-            tg_send(chat_id, "🎤 Ich konnte die Sprachnachricht leider nicht verstehen. "
-                             "Sprich sie bitte nochmal ein oder schreib mir das To-Do.", reply_to=reply_to)
+            tg_send(chat_id, "🎤 Hm, die Sprachnachricht hab ich nicht verstanden. "
+                             "Sprich sie nochmal ein oder tipp's kurz ab.", reply_to=reply_to)
             return
-        tg_send(chat_id, f"🎤 Verstanden: {text}", reply_to=reply_to)
+        tg_send(chat_id, f"🎤 Hab ich verstanden: {text}", reply_to=reply_to)
     if not text or cmd:
         return
 
     found = sort_todos(text, PEOPLE[person]["name"])
     if not found:  # in dieser Gruppe stehen nur Aufgaben - also Bescheid sagen, wenn keine erkannt wurde
-        tg_send(chat_id, "🤔 Ich habe keine Aufgabe erkannt. Schreib sie mir bitte nochmal anders, "
+        tg_send(chat_id, "🤔 Da hab ich keine Aufgabe rausgehört. Schreib's mir nochmal anders, "
                          "z. B. 'Wasser kaufen am Dienstag' oder 'Für Franz: Angebot schreiben bis Freitag 14 Uhr'.",
                 reply_to=reply_to)
         return
@@ -410,7 +411,7 @@ def handle(msg):
                       **({"desc": t["notes"]} if t.get("notes") else {}))
         if card.get("due"):
             state["cards"][card["id"]] = {"due": card["due"], "remindAt": remind_at_of(due, remind), "reminded": False}
-        lines.append(f"✅ {t['title']}" + (f" (⏰ {fmt_due(card['due'])})" if card.get("due") else "")
+        lines.append(f"✅ Ist drin: {t['title']}" + (f" (⏰ {fmt_due(card['due'])})" if card.get("due") else "")
                      + f"\n    → {' '.join(PEOPLE[o]['emoji'] + ' ' + PEOPLE[o]['name'] for o in owners)} · 💡 To-Do's Franny")
     try:
         save_state()
@@ -446,24 +447,24 @@ def handle_callback(cb):
             card = trello("PUT", f"/cards/{arg}", idList=LIST_DONE, dueComplete="true", pos="top")
         except RuntimeError as e:
             print("Erledigt ging nicht:", e, flush=True)
-            tg_edit(chat_id, msg["message_id"], "Diese Karte finde ich nicht mehr in Trello.")
+            tg_edit(chat_id, msg["message_id"], "Die Karte find ich in Trello nicht mehr 🤷")
             return
         state["cards"].pop(arg, None)
         save_state()
-        tg_edit(chat_id, msg["message_id"], f"✅ Erledigt: {card['name']}\n    → ✅ Done")
+        tg_edit(chat_id, msg["message_id"], f"✅ Stark, erledigt: {card['name']}\n    → ab nach ✅ Done 🎉")
     elif kind == "S":  # Spaeter nochmal erinnern: S:<kartenid>:<code>
         card_id, _, code = arg.partition(":")
         try:
             card = trello("GET", f"/cards/{card_id}", fields="name,due")
         except RuntimeError as e:
             print("Spaeter ging nicht:", e, flush=True)
-            tg_edit(chat_id, msg["message_id"], "Diese Karte finde ich nicht mehr in Trello.")
+            tg_edit(chat_id, msg["message_id"], "Die Karte find ich in Trello nicht mehr 🤷")
             return
         now = datetime.now(TZ)
         when = snooze_time(code, now)
         state["cards"][card_id] = {"due": card.get("due"), "remindAt": utc_iso(when), "reminded": False}
         save_state()
-        tg_edit(chat_id, msg["message_id"], f"😴 {card['name']}\nIch erinnere euch {snooze_text(when, now)} wieder.")
+        tg_edit(chat_id, msg["message_id"], f"😴 {card['name']}\nAlles klar, ich melde mich {snooze_text(when, now)} nochmal.")
 
 
 # --- Erinnerungen und Abend-Check ------------------------------------------------
@@ -486,7 +487,7 @@ def check_reminders():
             changed = True
         if entry.get("reminded") or not entry.get("remindAt") or parse_iso(entry["remindAt"]) > now:
             continue
-        text = f"🔔 {c['name']}\n{who(c)}\n⏰ {fmt_due(c['due'])}"
+        text = f"🔔 Hey {who(c)}, das steht an:\n👉 {c['name']}\n⏰ {fmt_due(c['due'])}"
         if c.get("desc"):
             text += f"\n📝 {c['desc'][:300]}"
         text += f"\n🔗 {c['shortUrl']}"
@@ -502,7 +503,8 @@ def check_reminders():
 
 
 def morning_check():
-    """Jeden Morgen ab 8 Uhr (bis 12 Uhr) einmal: fuer Sunny und fuer Franz getrennt, was ueberfaellig ist und heute ansteht."""
+    """Jeden Morgen ab 8 Uhr (bis 12 Uhr) einmal: fuer Sunny und fuer Franz getrennt, was ueberfaellig ist und heute ansteht,
+    dazu eine Erinnerung an Karten, die noch in der Eingangsliste liegen."""
     if not TG_CHAT:
         return
     now = datetime.now(TZ)
@@ -512,7 +514,8 @@ def morning_check():
     today = f"{now:%Y-%m-%d}"
     if state.get("morning") == today:
         return
-    cards = sorted((c for c in board_cards() if is_active(c) and c.get("due")), key=lambda c: c["due"])
+    everything = [c for c in board_cards() if is_active(c)]
+    cards = sorted((c for c in everything if c.get("due")), key=lambda c: c["due"])
     when = lambda c: parse_iso(c["due"]).astimezone(TZ)  # noqa: E731
     ok = True
     for key, p in PEOPLE.items():
@@ -521,13 +524,21 @@ def morning_check():
         today_ = [c for c in mine if when(c).date() == now.date()]
         if not overdue and not today_:
             continue  # nichts los: keine Nachricht
-        lines = [f"☀️ Guten Morgen, {p['name']} {p['emoji']}!"]
+        lines = [f"☀️ Moin {p['name']} {p['emoji']}! Das steht bei dir an:"]
         for label, items, fmt in (("⚠️ Überfällig", overdue, "%d.%m. %H:%M"), ("📌 Heute", today_, "%H:%M")):
             if items:
                 lines.append(f"\n{label}")
                 lines += [f"  • {c['name']} ⏰ {when(c):{fmt}}" for c in items[:MAX_LINES]]
                 if len(items) > MAX_LINES:
                     lines.append(f"  … und {len(items) - MAX_LINES} weitere")
+        ok = tg_send(TG_CHAT, "\n".join(lines)).get("ok") and ok
+    unsorted = [c for c in everything if c["idList"] == LIST_NEW]
+    if unsorted:  # neue Karten, die noch niemand aus der Eingangsliste einsortiert hat
+        lines = [f"📥 Ey, in „💡 To-Do's Franny“ liegen noch {len(unsorted)} Aufgaben, die keiner einsortiert hat. "
+                 "Schiebt die bitte aufs Board:"]
+        lines += [f"  • {who_emoji(c)} {c['name']}" for c in unsorted[:MAX_LINES]]
+        if len(unsorted) > MAX_LINES:
+            lines.append(f"  … und {len(unsorted) - MAX_LINES} weitere")
         ok = tg_send(TG_CHAT, "\n".join(lines)).get("ok") and ok
     if ok:
         state["morning"] = today
@@ -553,7 +564,7 @@ def evening_check():
         ("📌 Heute noch", [c for c in cards if when(c) >= now and when(c).date() == now.date()]),
         ("🌅 Morgen", [c for c in cards if when(c).date() == tomorrow]),
     ]
-    lines = ["🌙 Euer Abend-Check"]
+    lines = ["🌙 Abend-Check, ihr Lieben! Hier der Stand:"]
     for label, items in groups:
         if items:
             lines.append(f"\n{label}")
@@ -562,7 +573,7 @@ def evening_check():
             if len(items) > MAX_LINES:
                 lines.append(f"  … und {len(items) - MAX_LINES} weitere")
     if len(lines) == 1:
-        lines.append("Heute und morgen steht nichts Festes an. Schönen Abend! ✨")
+        lines.append("Heute und morgen ist nichts Festes dran – chillt schön! ✨")
     res = tg_send(TG_CHAT, "\n".join(lines))
     if res.get("ok"):
         state["evening"] = today
@@ -607,7 +618,7 @@ def main():
             except Exception as e:
                 print("Fehler:", repr(e), flush=True)
                 try:
-                    tg_send(msg["chat"]["id"], "⚠️ Das hat nicht geklappt. Versuch es bitte nochmal.")
+                    tg_send(msg["chat"]["id"], "⚠️ Uff, das hat nicht geklappt. Probier's bitte nochmal.")
                 except Exception:
                     pass
         if once and r.get("result"):
