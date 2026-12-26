@@ -24,7 +24,6 @@ jobs:
         env:
           JOLIE_MODEL: sonnet
           TIMEZONE: Europe/Berlin
-          GEMINI_MODEL: gemini-3.5-flash
           TELEGRAM_TOKEN: ${{ secrets.JOLIE_TELEGRAM_TOKEN }}
           TELEGRAM_USERS: ${{ secrets.TELEGRAM_USERS }}
           TRELLO_KEY: ${{ secrets.TRELLO_KEY }}
@@ -32,4 +31,3 @@ jobs:
           GIST_TOKEN: ${{ secrets.GIST_TOKEN }}
           TODO_GIST_ID: ${{ secrets.TODO_GIST_ID }}
           CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
-          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}

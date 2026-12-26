@@ -8,10 +8,11 @@
 - Gedaechtnis: verschluesselte Datei jolie.enc in der geheimen Gist (Schluessel aus dem Bot-Token abgeleitet).
 Das Repo und die Protokolle sind oeffentlich: nie Inhalte ausgeben, nur technische Angaben.
 
-Sprache, Telegram und Trello kommen aus bot.py. TELEGRAM_TOKEN muss hier deshalb der Token von JOLIES Bot sein.
+Sprachnachrichten wandelt Whisper direkt auf dem GitHub-Rechner um. Telegram und Trello kommen aus bot.py. TELEGRAM_TOKEN muss hier deshalb der Token von JOLIES Bot sein.
 """
 import base64
 import hashlib
+import io
 import json
 import os
 import subprocess
@@ -37,7 +38,7 @@ MAX_NOTES = 100
 MAX_PENDING = 20
 MAX_CARDS = 150  # so viele offene Karten bekommt Jolie zu sehen
 MORNING, AFTERNOON = 8, 16
-VOICE_WAIT = 30 * 60  # so lange (Sekunden) versucht Jolie eine Sprachnachricht erneut, wenn Google ausfaellt
+WHISPER_MODEL = os.environ.get("WHISPER_MODEL", "large-v3-turbo")  # Spracherkennung auf dem GitHub-Rechner, ohne Google
 CATCH_UP = 3  # verpasstes Briefing wird bis zu 3 Stunden nachgeholt
 
 SYSTEM = """Du bist Jolie, Sunnys persoenliche Assistentin und rechte Hand. Ihr schreibt hier per Telegram, meist unterwegs.
@@ -48,7 +49,8 @@ So redest du:
 - Bist du unsicher, frag nach. Rate nie und erfinde nichts.
 
 Das kannst du hier:
-- das gemeinsame Trello-Board von Sunny und Franz lesen (Stand steht in jeder Anfrage)
+- die Karten auf dem gemeinsamen Board "Franny's To-Do's" lesen (Stand steht in jeder Anfrage). Von anderen Boards siehst du nur Namen und Listen, nicht die Karten.
+- neue Karten auf jedem sichtbaren Board vorschlagen. Nennt Sunny kein Board, lass board_id und liste_id weg und frag nicht selbst nach: Sunny bekommt die Boards zum Antippen
 - Karten anlegen oder aendern VORSCHLAGEN. Sunny bekommt danach automatisch Tasten fuer Ja und Nein. Es passiert erst etwas, wenn Sunny Ja tippt. Sag also nie, dass etwas schon erledigt oder angelegt ist, sondern dass es auf das Ja wartet.
 - dir Notizen merken, wenn Sunny dich darum bittet oder etwas dauerhaft wichtig ist. Notizen vergessen geht nur als Vorschlag.
 Das kannst du hier noch nicht: Mails, Kalender, Dateien auf dem Mac, Internetsuche, Posten, Auftraege an die anderen KI-Mitarbeiter. Sag das offen und biete an, es als Notiz oder Karte festzuhalten.
@@ -66,7 +68,9 @@ SCHEMA = {
         "neue_karten": {"type": "array", "description": "Vorschlaege fuer neue Trello-Karten", "items": {
             "type": "object", "required": ["titel"], "properties": {
                 "titel": {"type": "string"}, "notiz": {"type": "string"}, "termin": DUE,
-                "liste_id": {"type": "string", "description": "Weglassen fuer die Eingangsliste To-Do's Franny"},
+                "board_id": {"type": "string", "description": "NUR wenn Sunny das Board in dieser Nachricht klar nennt oder beschreibt. "
+                                                              "Sonst weglassen: das Programm zeigt dann alle Boards zum Antippen."},
+                "liste_id": {"type": "string", "description": "Nur wenn Sunny eine Liste nennt"},
                 "wer": {**WHO, "description": "Weglassen, wenn die Karte fuer Sunny ist"}}}},
         "aenderungen": {"type": "array", "description": "Vorschlaege, Karten zu aendern, zu verschieben oder abzuhaken. "
                                                         "Nur die Felder angeben, die sich aendern.", "items": {
@@ -119,7 +123,7 @@ def get_state():
             except InvalidToken:  # Bot-Token wurde gewechselt: alten Stand aufheben, neu anfangen
                 print("Gedaechtnis passt nicht zum Token, fange neu an.", flush=True)
                 patch_gist({f"jolie-alt-{int(time.time())}.enc": {"content": raw}})
-        for key, empty in (("history", []), ("notes", {}), ("pending", {}), ("sent", {}), ("voices", [])):
+        for key, empty in (("history", []), ("notes", {}), ("pending", {}), ("sent", {})):
             data.setdefault(key, empty)
         _state = data
     return _state
@@ -146,8 +150,22 @@ def send(text, buttons=None):
 
 
 # --- Trello ------------------------------------------------------------------------
+_boards = (0, [])
+
+
+def boards():
+    """Alle Boards, die der Trello-Zugang sieht, mit ihren Listen. Franny's To-Do's steht vorn. Eine Minute zwischengespeichert."""
+    global _boards
+    if time.time() - _boards[0] > 60:
+        found = bot.trello("GET", "/members/me/boards", filter="open", fields="name,shortUrl", lists="open")
+        found.sort(key=lambda b: (b["id"] != bot.TRELLO_BOARD, b["name"].lower()))
+        _boards = (time.time(), [{"id": b["id"], "name": b["name"], "url": b.get("shortUrl", ""), "listen": {x["id"]: x["name"] for x in b.get("lists", [])}}
+                                 for b in found])
+    return _boards[1]
+
+
 def board_lists():
-    return {x["id"]: x["name"] for x in bot.trello("GET", f"/boards/{bot.TRELLO_BOARD}/lists", filter="open", fields="name")}
+    return next((b["listen"] for b in boards() if b["id"] == bot.TRELLO_BOARD), {})
 
 
 def read_board():
@@ -155,7 +173,7 @@ def read_board():
     cards = [{"id": c["id"], "titel": c["name"], "liste": lists.get(c["idList"], "?"), "termin": bot.fmt_due(c.get("due")),
               "wer": [bot.PERSON_BY_TRELLO[m] for m in c.get("idMembers", []) if m in bot.PERSON_BY_TRELLO],
               "notiz": (c.get("desc") or "")[:200]} for c in bot.board_cards() if bot.is_active(c)]
-    data = {"listen": lists, "karten": cards[:MAX_CARDS]}
+    data = {"boards": [{k: b[k] for k in ("id", "name", "listen")} for b in boards()], "karten_auf_frannys_todos": cards[:MAX_CARDS]}
     if len(cards) > MAX_CARDS:
         data["hinweis"] = f"{len(cards) - MAX_CARDS} weitere Karten sind hier nicht aufgefuehrt"
     return json.dumps(data, ensure_ascii=False)
@@ -182,10 +200,27 @@ def plan_new(a):
     if who not in ("sunny", "franz", "beide"):
         raise ToolError("wer muss sunny, franz oder beide sein")
     owners = list(bot.PEOPLE) if who == "beide" else [who]
-    target = a.get("liste_id") or bot.LIST_NEW
+    target, board_id, known = a.get("liste_id"), a.get("board_id"), boards()
+    if target:
+        board = next((b for b in known if target in b["listen"]), None)
+    elif board_id:
+        board = next((b for b in known if b["id"] == board_id), None)
+    elif len(known) == 1:
+        board = known[0]
+    else:  # Sunnys Regel: kein Board genannt -> Liste zum Antippen zeigen
+        return {"do": "ASK", "item": a, "text": f"➕ Neue Karte: {a['titel']}\n    Board: noch offen"}
+    if not board or not board["listen"]:
+        raise ToolError("Dieses Board oder diese Liste sehe ich nicht")
+    if not target:
+        target = bot.LIST_NEW if bot.LIST_NEW in board["listen"] else next(iter(board["listen"]))
+    if board["id"] != bot.TRELLO_BOARD:  # auf anderen Boards nur eintragen, wer dort Mitglied ist
+        members = {m["id"] for m in bot.trello("GET", f"/boards/{board['id']}/members", fields="id")}
+        owners = [o for o in owners if bot.PEOPLE[o]["trello"] in members]
     params = {"idList": target, "name": a["titel"], "pos": "bottom",
-              "idMembers": ",".join(bot.PEOPLE[o]["trello"] for o in owners)}
-    text = f"➕ Neue Karte: {a['titel']}\n    Liste: {list_name(target)}\n    Für: {' & '.join(bot.PEOPLE[o]['name'] for o in owners)}"
+              **({"idMembers": ",".join(bot.PEOPLE[o]["trello"] for o in owners)} if owners else {})}
+    text = f"➕ Neue Karte: {a['titel']}\n    Board: {board['name']}\n    Liste: {board['listen'][target]}"
+    if owners:
+        text += f"\n    Für: {' & '.join(bot.PEOPLE[o]['name'] for o in owners)}"
     if a.get("termin"):
         params["due"] = to_utc(a["termin"])
         text += f"\n    Termin: {bot.fmt_due(params['due'])}"
@@ -224,6 +259,30 @@ def plan_change(a):
         raise ToolError("Es wurde nichts angegeben, was sich aendern soll")
     return {"do": "PUT", "path": f"/cards/{card_id}", "params": params,
             "text": f"✏️ Karte: {card['name']}\n    " + "\n    ".join(lines)}
+
+
+# --- Sprache -> Text (Whisper, laeuft lokal: kostenlos, und nichts geht an Google) ------
+_whisper = None
+
+
+def whisper():
+    global _whisper
+    if _whisper is None:
+        from faster_whisper import WhisperModel
+        _whisper = WhisperModel(WHISPER_MODEL, device="cpu", compute_type="int8")
+    return _whisper
+
+
+def transcribe(file_id):
+    info = requests.get(f"{bot.TG}/getFile", params={"file_id": file_id}, timeout=30).json()
+    r = requests.get(f"https://api.telegram.org/file/bot{bot.TG_TOKEN}/{info['result']['file_path']}", timeout=60)
+    r.raise_for_status()
+    start = time.time()
+    parts, meta = whisper().transcribe(io.BytesIO(r.content), language="de", vad_filter=True,
+                                       initial_prompt="Sunny spricht mit Jolie über Trello, Franny's To-Do's und Franz.")
+    text = " ".join(p.text.strip() for p in parts).strip()
+    print(f"Sprache: {meta.duration:.0f} s Ton in {time.time() - start:.0f} s umgewandelt", flush=True)
+    return text
 
 
 # --- Claude (ueber Sunnys Abo) -------------------------------------------------------
@@ -294,8 +353,37 @@ def think(text):
 
 # --- Nachrichten und Tasten -------------------------------------------------------------
 def offer(pid, plans):
+    if any(p["do"] == "ASK" for p in plans):
+        ask_board(pid, plans)
+        return
     send("⏳ Wartet auf dein Ja:\n\n" + "\n\n".join(p["text"] for p in plans),
          [[{"text": "✅ Ja, machen", "callback_data": f"J:{pid}"}, {"text": "❌ Nein", "callback_data": f"N:{pid}"}]])
+
+
+def ask_board(pid, plans):
+    """Zeigt alle Boards als Tasten fuer die erste Karte ohne Board. 24 Zeichen Board-ID passen in callback_data (max. 64)."""
+    card = next(p for p in plans if p["do"] == "ASK")
+    rows = [[{"text": b["name"][:60], "callback_data": f"B:{pid}:{b['id']}"}] for b in boards()[:40]]
+    send(f"🗂 In welches Board soll das?\n\n➕ {card['item']['titel']}",
+         [*rows, [{"text": "❌ Doch nicht", "callback_data": f"N:{pid}"}]])
+
+
+def pick_board(pid, board_id, message_id):
+    state = get_state()
+    plans = state["pending"].get(pid) or []
+    i = next((n for n, p in enumerate(plans) if p["do"] == "ASK"), None)
+    if i is None:
+        bot.tg_edit(SUNNY_ID, message_id, "Das ist schon entschieden 👍")
+        return
+    try:
+        plans[i] = plan_new({**plans[i]["item"], "board_id": board_id})
+    except ToolError as e:
+        send(f"⚠️ {e}. Such bitte ein anderes aus.")
+        return
+    save_state()
+    name = next(b["name"] for b in boards() if b["id"] == board_id)
+    bot.tg_edit(SUNNY_ID, message_id, f"🗂 {plans[i]['params']['name']} → {name}")
+    offer(pid, plans)
 
 
 def is_sunny(chat, sender):
@@ -330,9 +418,7 @@ def handle(msg):
              if state["notes"] else "Ich habe mir noch nichts gemerkt.")
         return
     if cmd == "/boards":  # zeigt, welche Boards der Trello-Zugang ueberhaupt sieht
-        boards = bot.trello("GET", "/members/me/boards", filter="open", fields="name")
-        send("🗂 Diese Boards sieht mein Trello-Zugang:\n" + "\n".join(
-            f"• {b['name']}" + (" (damit arbeite ich)" if b["id"] == bot.TRELLO_BOARD else "") for b in boards))
+        send("🗂 Diese Boards sehe ich:\n" + "\n".join(f"• {b['name']}\n  {b['url']}" for b in boards()))
         return
     if cmd == "/neu":
         state["history"] = []
@@ -340,16 +426,7 @@ def handle(msg):
         send("Okay, frischer Start. Deine Notizen und offenen Freigaben habe ich noch.")
         return
     if voice:
-        job = {"file_id": voice["file_id"], "mime": voice.get("mime_type"), "until": time.time() + VOICE_WAIT}
-        try:
-            handle_voice(job)
-        except requests.RequestException as e:
-            if not google_down(e):
-                raise
-            state["voices"].append(job)
-            save_state()
-            send("🎤 Deine Sprachnachricht ist da, aber Googles Spracherkennung ist gerade überlastet. "
-                 "Ich versuche es bis zu 30 Minuten lang immer wieder, du musst nichts tun. Eilig? Dann tipp es mir kurz.")
+        handle_voice(voice)
         return
     if not text:
         send("Damit kann ich hier noch nichts anfangen. Schick mir bitte Text oder eine Sprachnachricht.")
@@ -357,41 +434,25 @@ def handle(msg):
     answer_text(text)
 
 
-def google_down(e):
-    """Voruebergehende Stoerung (ueberlastet, zu viele Anfragen, keine Verbindung) - ein neuer Versuch lohnt sich."""
-    code = e.response.status_code if getattr(e, "response", None) is not None else None
-    return code is None or code == 429 or code >= 500
-
-
-def handle_voice(job):
-    requests.post(f"{bot.TG}/sendChatAction", json={"chat_id": SUNNY_ID, "action": "typing"}, timeout=30)
-    text = bot.transcribe(job["file_id"], job["mime"]).strip()
-    if len(text) < 2 or bot.NOT_UNDERSTOOD in text:
-        send("🎤 Das habe ich nicht verstanden. Sprich es bitte nochmal ein oder tipp es kurz.")
-        return
-    send(f"🎤 Verstanden: {text}")
+def handle_voice(voice):
+    note = bot.tg_send(SUNNY_ID, "🎤 Kam an, ich höre kurz rein …")
     try:
+        text = transcribe(voice["file_id"])
+    except Exception as e:
+        log_error(e)
+        text = None
+    if text is None:
+        reply = "🎤 Das Umwandeln hat gerade nicht geklappt. Diktier es bitte über das Mikrofon deiner Tastatur oder tipp es kurz."
+    elif len(text) < 2:
+        reply = "🎤 Das habe ich nicht verstanden. Sprich es bitte nochmal ein oder tipp es kurz."
+    else:
+        reply = f"🎤 Verstanden: {text}"
+    if note.get("ok") and len(reply) < 4000:
+        bot.tg_edit(SUNNY_ID, note["result"]["message_id"], reply)
+    else:
+        send(reply)
+    if text and len(text) >= 2:
         answer_text(text)
-    except Exception as e:  # der Text ist da: nicht als Google-Stoerung behandeln und nicht erneut abtippen lassen
-        log_error(e)
-        send("⚠️ " + explain(e))
-
-
-def retry_voices():
-    """Versucht wartende Sprachnachrichten erneut, eine pro Runde (etwa jede Minute)."""
-    voices = get_state()["voices"]
-    if not voices:
-        return
-    job = voices[0]
-    try:
-        handle_voice(job)
-    except requests.RequestException as e:
-        if google_down(e) and time.time() < job["until"]:
-            return
-        log_error(e)
-        send("🎤 Eine Sprachnachricht von dir konnte ich leider nicht umwandeln. Schick sie bitte später nochmal oder tipp sie kurz.")
-    voices.remove(job)
-    save_state()
 
 
 def answer_text(text):
@@ -426,12 +487,19 @@ def handle_callback(cb):
         return
     requests.post(f"{bot.TG}/answerCallbackQuery", json={"callback_query_id": cb["id"]}, timeout=30)
     kind, _, pid = (cb.get("data") or "").partition(":")
+    if kind == "B":
+        pid, _, board_id = pid.partition(":")
+        pick_board(pid, board_id, msg["message_id"])
+        return
     state = get_state()
     plans = state["pending"].get(pid)
     if kind not in ("J", "N"):
         return
     if not plans:
         bot.tg_edit(SUNNY_ID, msg["message_id"], "Das ist schon entschieden 👍")
+        return
+    if kind == "J" and any(p["do"] == "ASK" for p in plans):
+        ask_board(pid, plans)
         return
     del state["pending"][pid]
     try:
@@ -523,7 +591,7 @@ def explain(e):
 
 def main():
     needed = {"TELEGRAM_TOKEN": bot.TG_TOKEN, "TELEGRAM_USERS (mit sunny)": SUNNY_ID, "GIST_TOKEN": bot.GIST_TOKEN,
-              "TODO_GIST_ID": bot.GIST_ID, "CLAUDE_CODE_OAUTH_TOKEN": CLAUDE_TOKEN, "GEMINI_API_KEY": bot.GEMINI_KEY,
+              "TODO_GIST_ID": bot.GIST_ID, "CLAUDE_CODE_OAUTH_TOKEN": CLAUDE_TOKEN,
               "TRELLO_KEY": bot.TRELLO_KEY, "TRELLO_TOKEN": bot.TRELLO_TOKEN}
     missing = [k for k, v in needed.items() if not v]
     if missing:
@@ -531,6 +599,10 @@ def main():
     minutes = next((int(a.split("=", 1)[1]) for a in sys.argv if a.startswith("--minuten=")), 0)
     deadline = time.time() + minutes * 60 if minutes else None
     print("Jolie läuft, Modell:", MODEL, flush=True)
+    try:
+        whisper()  # gleich laden, damit die erste Sprachnachricht nicht warten muss
+    except Exception as e:
+        log_error(e)
     offset = None
     while not deadline or time.time() < deadline:
         try:
@@ -557,11 +629,10 @@ def main():
                         send("⚠️ " + explain(e))
                     except requests.RequestException:
                         pass
-        for job in (retry_voices, check_briefing):
-            try:
-                job()
-            except Exception as e:
-                log_error(e)
+        try:
+            check_briefing()
+        except Exception as e:
+            log_error(e)
     if offset is not None:  # Verarbeitetes bestaetigen, damit der naechste Lauf nichts doppelt macht
         requests.get(f"{bot.TG}/getUpdates", params={"timeout": 0, "offset": offset}, timeout=30)
     print("Zeit um, bis zum nächsten Lauf.", flush=True)
