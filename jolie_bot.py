@@ -56,6 +56,7 @@ Das kannst du hier:
 - alle Boards in "boards" lesen und dort arbeiten. Die Karten von "Franny's To-Do's" (gemeinsam mit Franz) stehen immer in der Anfrage. Brauchst du Karten eines anderen Boards, trag dessen ID in boards_lesen ein: Du bekommst sie dann sofort und antwortest erst danach. Behaupte nie etwas ueber Karten, die du nicht gesehen hast, und lade nur Boards, die du fuer die Frage brauchst.
 - neue Karten auf jedem sichtbaren Board vorschlagen. Nennt Sunny kein Board, lass board_id und liste_id weg und frag nicht selbst nach: Sunny bekommt die Boards zum Antippen
 - Karten anlegen oder aendern VORSCHLAGEN. Sunny bekommt danach automatisch Tasten fuer Ja und Nein. Es passiert erst etwas, wenn Sunny Ja tippt. Sag also nie, dass etwas schon erledigt oder angelegt ist, sondern dass es auf das Ja wartet.
+- Sunny zu einer Uhrzeit in Telegram erinnern (Feld erinnerungen, nicht neue_karten). Das gilt sofort, ohne Ja. Das Programm schreibt die genaue Zeit selbst unter deine Antwort. Fehlt Tag oder Uhrzeit, frag nach. Regelmaessige Erinnerungen (jeden Montag usw.) gibt es noch nicht, sag das offen.
 - dir Notizen merken, wenn Sunny dich darum bittet oder etwas dauerhaft wichtig ist. Notizen vergessen geht nur als Vorschlag.
 Das kannst du hier noch nicht: Mails, Kalender, Dateien auf dem Mac, Internetsuche, Posten, Auftraege an die anderen KI-Mitarbeiter. Sag das offen und biete an, es als Notiz oder Karte festzuhalten.
 
@@ -83,10 +84,17 @@ SCHEMA = {
             "type": "object", "required": ["karte_id"], "properties": {
                 "karte_id": {"type": "string"}, "titel": {"type": "string"}, "termin": DUE, "liste_id": {"type": "string"},
                 "erledigt": {"type": "boolean", "description": "true = abhaken und nach Done verschieben"}}}},
+        "erinnerungen": {"type": "array", "description": "Erinnerungen, die Sunny zu einer Uhrzeit in Telegram bekommen moechte", "items": {
+            "type": "object", "required": ["text", "zeit"], "properties": {
+                "text": {"type": "string", "description": "Kurz, woran erinnert wird"},
+                "zeit": {"type": "string", "description": "Deutsche Zeit als YYYY-MM-DDTHH:MM"},
+                "dashboard": {"type": "boolean", "description": "true NUR wenn Sunny ausdruecklich sagt, dass es auch ins Dashboard oder "
+                                                                "nach Trello soll. Sonst weglassen: Franz kann die Karte sehen."}}}},
+        "erinnerungen_loeschen": {"type": "array", "items": {"type": "string"}, "description": "IDs von Erinnerungen, Vorschlag zum Loeschen"},
         "notizen_merken": {"type": "array", "items": {"type": "string"}, "description": "Kurze Saetze, die du dir dauerhaft merkst"},
         "notizen_vergessen": {"type": "array", "items": {"type": "string"}, "description": "IDs von Notizen, Vorschlag zum Loeschen"},
     },
-    "required": ["antwort", "boards_lesen", "neue_karten", "aenderungen", "notizen_merken", "notizen_vergessen"],
+    "required": ["antwort", "boards_lesen", "neue_karten", "aenderungen", "erinnerungen", "erinnerungen_loeschen", "notizen_merken", "notizen_vergessen"],
 }
 
 
@@ -129,7 +137,7 @@ def get_state():
             except InvalidToken:  # Bot-Token wurde gewechselt: alten Stand aufheben, neu anfangen
                 print("Gedaechtnis passt nicht zum Token, fange neu an.", flush=True)
                 patch_gist({f"jolie-alt-{int(time.time())}.enc": {"content": raw}})
-        for key, empty in (("history", []), ("notes", {}), ("pending", {}), ("sent", {})):
+        for key, empty in (("history", []), ("notes", {}), ("pending", {}), ("sent", {}), ("reminders", {})):
             data.setdefault(key, empty)
         _state = data
     return _state
@@ -255,6 +263,35 @@ def plan_new(a):
     return {"do": "POST", "path": "/cards", "params": params, "text": text}
 
 
+def when_text(iso):
+    t = bot.parse_iso(iso).astimezone(bot.TZ)
+    return f"{['Mo', 'Di', 'Mi', 'Do', 'Fr', 'Sa', 'So'][t.weekday()]} {t:%d.%m.} um {t:%H:%M} Uhr"
+
+
+def add_reminder(a):
+    """Legt die Telegram-Erinnerung sofort an. Liefert (Bestaetigung, Kartenvorschlag oder None)."""
+    text, at = str(a.get("text") or "").strip()[:500], to_utc(a.get("zeit"))
+    if not text:
+        raise ToolError("Bei der Erinnerung fehlt, worum es geht")
+    if bot.parse_iso(at) <= datetime.now(bot.TZ):
+        raise ToolError(f"Die Zeit fuer die Erinnerung ist schon vorbei ({when_text(at)})")
+    rid = uuid.uuid4().hex[:8]
+    get_state()["reminders"][rid] = {"text": text, "at": at, "sent": False}
+    plan = None
+    if a.get("dashboard") is True:
+        params = {"idList": bot.LIST_NEW, "name": text, "pos": "bottom", "idMembers": SUNNY, "due": at, "desc": bot.JOLIE_MARK}
+        plan = {"do": "POST", "path": "/cards", "params": params, "reminder": rid,
+                "text": f"➕ Karte fürs Dashboard: {text}\n    Board: Franny's To-Do's (Franz sieht sie auch)\n    Termin: {when_text(at)}"}
+    return f"⏰ Ich erinnere dich: {text}\n    {when_text(at)}", plan
+
+
+def plan_drop_reminder(rid):
+    rem = get_state()["reminders"].get(rid)
+    if not rem or rem["sent"]:
+        raise ToolError("Diese Erinnerung gibt es nicht")
+    return {"do": "REMINDER", "id": rid, "text": f"🗑 Erinnerung löschen: {rem['text']} ({when_text(rem['at'])})"}
+
+
 def plan_forget(note_id):
     note = get_state()["notes"].get(note_id)
     if not note:
@@ -357,6 +394,8 @@ def think(text):
     state = get_state()
     now = datetime.now(bot.TZ)
     day = ["Montag", "Dienstag", "Mittwoch", "Donnerstag", "Freitag", "Samstag", "Sonntag"][now.weekday()]
+    open_reminders = {k: {"text": v["text"], "zeit": when_text(v["at"])} for k, v in state["reminders"].items() if not v["sent"]}
+
     def ask(extra=()):
         try:
             board = read_board(extra)
@@ -365,6 +404,7 @@ def think(text):
         return ask_claude("\n\n".join([
             f"Jetzt ist {day}, {now:%d.%m.%Y, %H:%M} Uhr deutscher Zeit.",
             f"<notizen>\n{json.dumps(state['notes'], ensure_ascii=False)}\n</notizen>",
+            f"<offene_erinnerungen>\n{json.dumps(open_reminders, ensure_ascii=False)}\n</offene_erinnerungen>",
             f"<trello>\n{board}\n</trello>",
             f"<bisheriges_gespraech>\n{json.dumps(state['history'], ensure_ascii=False)}\n</bisheriges_gespraech>",
             *(["Die Karten der angeforderten Boards sind jetzt dabei. Antworte nun, boards_lesen bleibt leer."] if extra else []),
@@ -373,9 +413,10 @@ def think(text):
     out = ask()
     if out.get("boards_lesen"):  # selten gebrauchte Boards nur bei Bedarf laden, das schont Sunnys Claude-Limit
         out = ask(set(out["boards_lesen"]))
-    plans, problems = [], []
+    plans, problems, confirmed = [], [], []
     for build, items in ((plan_new, out.get("neue_karten")), (plan_change, out.get("aenderungen")),
-                         (plan_forget, out.get("notizen_vergessen"))):
+                         (plan_forget, out.get("notizen_vergessen")),
+                         (plan_drop_reminder, out.get("erinnerungen_loeschen"))):
         for item in items or []:
             try:
                 plans.append(build(item))
@@ -383,6 +424,13 @@ def think(text):
                 problems.append(str(e))
             except (RuntimeError, requests.RequestException):
                 problems.append("Trello antwortet gerade nicht")
+    for item in out.get("erinnerungen") or []:
+        try:
+            line, plan = add_reminder(item)
+            confirmed.append(line)
+            plans += [plan] if plan else []
+        except ToolError as e:
+            problems.append(str(e))
     for note in out.get("notizen_merken") or []:
         if len(state["notes"]) >= MAX_NOTES:
             problems.append("Mein Notizbuch ist voll")
@@ -390,6 +438,8 @@ def think(text):
         if note.strip():
             state["notes"][uuid.uuid4().hex[:6]] = {"text": note.strip()[:500], "am": f"{now:%d.%m.%Y}"}
     answer = str(out.get("antwort") or "").strip() or "Hier, schau mal:"
+    if confirmed:
+        answer += "\n\n" + "\n".join(confirmed)
     if problems:
         answer += "\n\n⚠️ Nicht alles konnte ich vorbereiten: " + "; ".join(dict.fromkeys(problems)) + "."
     return answer, plans
@@ -460,7 +510,7 @@ def handle(msg):
         send("Hey Sunny! 🎀 Ich bin's, Jolie.\n\nSprich mir einfach rein oder schreib mir.\n\n"
              "• Ich lese euer Trello-Board und bereite Karten vor\n• Geändert wird erst, wenn du ✅ Ja tippst\n"
              "• Um 8 und 16 Uhr kommt dein Briefing\n\n"
-             "/briefing: jetzt ein Briefing\n/offen: was auf dein Ja wartet\n/notizen: was ich mir gemerkt habe\n/boards: welche Trello-Boards ich sehe\n/auswahl: Boards für mich an- und abwählen\n/neu: unser Gespräch vergessen")
+             "/briefing: jetzt ein Briefing\n/offen: was auf dein Ja wartet\n/notizen: was ich mir gemerkt habe\n/boards: welche Trello-Boards ich sehe\n/erinnerungen: woran ich dich noch erinnere\n/auswahl: Boards für mich an- und abwählen\n/neu: unser Gespräch vergessen")
         return
     if cmd == "/briefing":
         send(briefing(datetime.now(bot.TZ)))
@@ -477,6 +527,11 @@ def handle(msg):
         return
     if cmd == "/boards":  # zeigt, welche Boards der Trello-Zugang ueberhaupt sieht
         send("🗂 Diese Boards sehe ich:\n" + "\n".join(f"• {b['name']}\n  {b['url']}" for b in boards()))
+        return
+    if cmd == "/erinnerungen":
+        rems = sorted((v for v in state["reminders"].values() if not v["sent"]), key=lambda v: v["at"])
+        send("⏰ Daran erinnere ich dich:\n" + "\n".join(f"• {when_text(v['at'])}: {v['text']}" for v in rems)
+             if rems else "Es ist keine Erinnerung offen.")
         return
     if cmd == "/auswahl":
         send("🗂 Mit welchen Boards soll ich arbeiten? Zum Ändern antippen.", choice_buttons())
@@ -548,6 +603,10 @@ def handle_callback(cb):
         return
     requests.post(f"{bot.TG}/answerCallbackQuery", json={"callback_query_id": cb["id"]}, timeout=30)
     kind, _, pid = (cb.get("data") or "").partition(":")
+    if kind == "E":
+        rid, _, code = pid.partition(":")
+        answer_reminder(rid, code, msg["message_id"])
+        return
     if kind == "A":
         toggle_board(pid, msg["message_id"])
         return
@@ -580,8 +639,12 @@ def handle_callback(cb):
             try:
                 if p["do"] == "NOTE":
                     state["notes"].pop(p["id"], None)
+                elif p["do"] == "REMINDER":
+                    state["reminders"].pop(p["id"], None)
                 else:
-                    bot.trello(p["do"], p["path"], **p["params"])
+                    made = bot.trello(p["do"], p["path"], **p["params"])
+                    if p.get("reminder") in state["reminders"]:
+                        state["reminders"][p["reminder"]]["card"] = made.get("id")
                 lines.append("✅ Erledigt\n" + p["text"])
             except requests.Timeout:
                 lines.append("⚠️ Unklar, Trello hat nicht geantwortet. Schau bitte kurz ins Board.\n" + p["text"])
@@ -639,6 +702,84 @@ def check_briefing(now=None):
         save_state()
 
 
+# --- Erinnerungen ---------------------------------------------------------------------------
+def card_changed(v, now):
+    """Gleicht eine faellige Erinnerung mit ihrer Karte ab. True, wenn jetzt nicht erinnert werden soll."""
+    try:
+        card = bot.trello("GET", f"/cards/{v['card']}", fields="due,dueComplete,closed,idList")
+    except (RuntimeError, requests.RequestException) as e:
+        log_error(e)  # im Zweifel lieber erinnern
+        return False
+    if card.get("dueComplete") or card.get("closed") or card.get("idList") == bot.LIST_DONE:
+        v["at"] = None
+        return True
+    if card.get("due") and bot.parse_iso(card["due"]) > now:
+        v["at"] = card["due"]
+        return True
+    return False
+
+
+def check_reminders(now=None):
+    now = now or datetime.now(bot.TZ)
+    state, changed = get_state(), False
+    for rid, v in list(state["reminders"].items()):
+        at = bot.parse_iso(v["at"])
+        if v["sent"]:
+            if at < now - timedelta(days=7):  # laengst erledigt: aufraeumen
+                del state["reminders"][rid]
+                changed = True
+            continue
+        if at > now:
+            continue
+        if v.get("card") and card_changed(v, now):  # in Trello erledigt oder verschoben
+            if v["at"] is None:
+                del state["reminders"][rid]
+            changed = True
+            continue
+        late = f"\n(geplant war {when_text(v['at'])})" if now - at > timedelta(minutes=5) else ""
+        keys = [[{"text": "✅ Erledigt", "callback_data": f"E:{rid}:ok"}],
+                [{"text": t, "callback_data": f"E:{rid}:{c}"} for t, c in (("😴 10 Min", "10m"), ("😴 1 Std", "1h"), ("🌅 Morgen 8 Uhr", "mo"))]]
+        if send(f"🔔 Erinnerung: {v['text']}{late}", keys).get("ok"):
+            v["sent"] = changed = True
+            save_state()  # sofort merken, damit nichts doppelt kommt
+    if changed:
+        save_state()
+
+
+def answer_reminder(rid, code, message_id):
+    state = get_state()
+    v = state["reminders"].get(rid)
+    if not v or not v["sent"]:
+        bot.tg_edit(SUNNY_ID, message_id, "Das ist schon entschieden 👍")
+        return
+    if code == "ok":
+        del state["reminders"][rid]
+        text, change = f"✅ Erledigt: {v['text']}", {"idList": bot.LIST_DONE, "dueComplete": "true", "pos": "top"}
+    else:
+        now = datetime.now(bot.TZ)
+        v.update(at=bot.utc_iso(now + timedelta(minutes=10) if code == "10m" else bot.snooze_time(code, now)), sent=False)
+        text, change = f"😴 {v['text']}\nIch melde mich wieder: {when_text(v['at'])}", {"due": v["at"]}
+    save_state()
+    if v.get("card"):  # Karte fuers Dashboard mitziehen
+        try:
+            bot.trello("PUT", f"/cards/{v['card']}", **change)
+        except (RuntimeError, requests.RequestException) as e:
+            log_error(e)
+            text += "\n⚠️ Die Trello-Karte konnte ich nicht anpassen."
+    bot.tg_edit(SUNNY_ID, message_id, text)
+
+
+def wait_seconds():
+    """So lange auf neue Nachrichten warten, aber hoechstens bis zur naechsten Erinnerung."""
+    try:
+        nexts = [bot.parse_iso(v["at"]) for v in get_state()["reminders"].values() if not v["sent"]]
+    except Exception as e:
+        log_error(e)
+        return 50
+    left = min(((t - datetime.now(bot.TZ)).total_seconds() for t in nexts), default=50)
+    return int(max(1, min(50, left + 1)))
+
+
 # --- Ablauf ---------------------------------------------------------------------------------
 def log_error(e):
     """Nur Art und Stelle des Fehlers: das Protokoll ist oeffentlich."""
@@ -670,7 +811,7 @@ def main():
     offset = None
     while not deadline or time.time() < deadline:
         try:
-            res = requests.get(f"{bot.TG}/getUpdates", params={"timeout": 50, "offset": offset}, timeout=70).json()
+            res = requests.get(f"{bot.TG}/getUpdates", params={"timeout": wait_seconds(), "offset": offset}, timeout=70).json()
             if not res.get("ok"):
                 raise RuntimeError(f"Telegram {res.get('error_code')}")
         except Exception as e:  # nur die Art des Fehlers: die Adresse enthaelt den Token
@@ -693,10 +834,11 @@ def main():
                         send("⚠️ " + explain(e))
                     except requests.RequestException:
                         pass
-        try:
-            check_briefing()
-        except Exception as e:
-            log_error(e)
+        for job in (check_reminders, check_briefing):
+            try:
+                job()
+            except Exception as e:
+                log_error(e)
     if offset is not None:  # Verarbeitetes bestaetigen, damit der naechste Lauf nichts doppelt macht
         requests.get(f"{bot.TG}/getUpdates", params={"timeout": 0, "offset": offset}, timeout=30)
     print("Zeit um, bis zum nächsten Lauf.", flush=True)

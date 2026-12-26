@@ -154,6 +154,14 @@ def board_cards():
                   fields="name,desc,due,dueComplete,idList,idMembers,shortUrl")
 
 
+JOLIE_MARK = "⏰ Jolie-Erinnerung"  # steht in der Beschreibung von Karten, an die Jolie in ihrem eigenen Chat erinnert
+
+
+def group_cards():
+    """Karten, um die sich der Bot in der Gruppe kuemmert (ohne die von Jolie)."""
+    return [c for c in board_cards() if JOLIE_MARK not in (c.get("desc") or "")]
+
+
 def is_active(card):
     return not card.get("dueComplete") and card.get("idList") != LIST_DONE
 
@@ -474,7 +482,7 @@ def check_reminders():
         return
     state = get_state()
     now = datetime.now(ZoneInfo("UTC"))
-    cards = {c["id"]: c for c in board_cards() if is_active(c) and c.get("due")}
+    cards = {c["id"]: c for c in group_cards() if is_active(c) and c.get("due")}
     changed = False
     for card_id, c in cards.items():
         entry = state["cards"].get(card_id)
@@ -514,7 +522,7 @@ def morning_check():
     today = f"{now:%Y-%m-%d}"
     if state.get("morning") == today:
         return
-    everything = [c for c in board_cards() if is_active(c)]
+    everything = [c for c in group_cards() if is_active(c)]
     cards = sorted((c for c in everything if c.get("due")), key=lambda c: c["due"])
     when = lambda c: parse_iso(c["due"]).astimezone(TZ)  # noqa: E731
     ok = True
@@ -557,7 +565,7 @@ def evening_check():
     if state.get("evening") == today:
         return
     tomorrow = (now + timedelta(days=1)).date()
-    cards = sorted((c for c in board_cards() if is_active(c) and c.get("due")), key=lambda c: c["due"])
+    cards = sorted((c for c in group_cards() if is_active(c) and c.get("due")), key=lambda c: c["due"])
     when = lambda c: parse_iso(c["due"]).astimezone(TZ)  # noqa: E731
     groups = [
         ("⚠️ Überfällig", [c for c in cards if when(c) < now]),

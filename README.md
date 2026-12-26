@@ -64,6 +64,9 @@ Hinweis: GitHub pausiert geplante Workflows, wenn im Repo 60 Tage lang nichts pa
 und schickt Briefings um 8 und 16 Uhr. Zusätzliche Secrets: `JOLIE_TELEGRAM_TOKEN` (Token des Jolie-Bots) und
 `CLAUDE_CODE_OAUTH_TOKEN` (am Mac mit `claude setup-token` erzeugt, gilt ein Jahr, nutzt das Claude-Abo).
 
+Erinnerungen zu einer Uhrzeit kommen nur in Jolies Chat. Mit dem Zusatz „auch ins Dashboard“ entsteht zusätzlich eine Karte mit
+„⏰ Jolie-Erinnerung“ in der Beschreibung. Um diese Karten kümmert sich der To-Do-Bot in der Gruppe nicht.
+
 ## Warum Telegram und nicht WhatsApp?
 WhatsApp erlaubt automatische Nachrichten nur über die *WhatsApp Business Cloud API* von Meta
 (Business-Konto, eigene Telefonnummer, genehmigte Nachrichtenvorlagen, ggf. Kosten pro Nachricht).
