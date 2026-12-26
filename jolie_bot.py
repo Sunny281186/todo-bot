@@ -15,6 +15,7 @@ import hashlib
 import io
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -52,7 +53,7 @@ So redest du:
 - Bist du unsicher, frag nach. Rate nie und erfinde nichts.
 
 Das kannst du hier:
-- die Karten auf dem gemeinsamen Board "Franny's To-Do's" lesen (Stand steht in jeder Anfrage). Von anderen Boards siehst du nur Namen und Listen, nicht die Karten.
+- alle Boards in "boards" lesen und dort arbeiten. Die Karten von "Franny's To-Do's" (gemeinsam mit Franz) stehen immer in der Anfrage. Brauchst du Karten eines anderen Boards, trag dessen ID in boards_lesen ein: Du bekommst sie dann sofort und antwortest erst danach. Behaupte nie etwas ueber Karten, die du nicht gesehen hast, und lade nur Boards, die du fuer die Frage brauchst.
 - neue Karten auf jedem sichtbaren Board vorschlagen. Nennt Sunny kein Board, lass board_id und liste_id weg und frag nicht selbst nach: Sunny bekommt die Boards zum Antippen
 - Karten anlegen oder aendern VORSCHLAGEN. Sunny bekommt danach automatisch Tasten fuer Ja und Nein. Es passiert erst etwas, wenn Sunny Ja tippt. Sag also nie, dass etwas schon erledigt oder angelegt ist, sondern dass es auf das Ja wartet.
 - dir Notizen merken, wenn Sunny dich darum bittet oder etwas dauerhaft wichtig ist. Notizen vergessen geht nur als Vorschlag.
@@ -68,6 +69,8 @@ SCHEMA = {
     "type": "object",
     "properties": {
         "antwort": {"type": "string", "description": "Dein Text an Sunny"},
+        "boards_lesen": {"type": "array", "items": {"type": "string"},
+                         "description": "IDs von Boards, deren Karten dir fuer die Antwort fehlen. Dann bleiben die anderen Felder leer."},
         "neue_karten": {"type": "array", "description": "Vorschlaege fuer neue Trello-Karten", "items": {
             "type": "object", "required": ["titel"], "properties": {
                 "titel": {"type": "string"}, "notiz": {"type": "string"}, "termin": DUE,
@@ -83,7 +86,7 @@ SCHEMA = {
         "notizen_merken": {"type": "array", "items": {"type": "string"}, "description": "Kurze Saetze, die du dir dauerhaft merkst"},
         "notizen_vergessen": {"type": "array", "items": {"type": "string"}, "description": "IDs von Notizen, Vorschlag zum Loeschen"},
     },
-    "required": ["antwort", "neue_karten", "aenderungen", "notizen_merken", "notizen_vergessen"],
+    "required": ["antwort", "boards_lesen", "neue_karten", "aenderungen", "notizen_merken", "notizen_vergessen"],
 }
 
 
@@ -180,19 +183,32 @@ def boards():
     return [b for b in all_boards() if b["id"] in ids]
 
 
-def board_lists():
-    return next((b["listen"] for b in boards() if b["id"] == bot.TRELLO_BOARD), {})
+def done_list(board):
+    """Erledigt-Liste eines Boards oder None."""
+    if board["id"] == bot.TRELLO_BOARD:
+        return bot.LIST_DONE
+    return next((i for i, n in board["listen"].items() if re.search(r"\b(done|erledigt|fertig|abgeschlossen)\b", n.lower())), None)
 
 
-def read_board():
-    lists = board_lists()
-    cards = [{"id": c["id"], "titel": c["name"], "liste": lists.get(c["idList"], "?"), "termin": bot.fmt_due(c.get("due")),
+def read_cards(board):
+    """Offene Karten eines Boards, kurz gefasst."""
+    done = done_list(board)
+    found = bot.trello("GET", f"/boards/{board['id']}/cards", filter="open", fields="name,desc,due,dueComplete,idList,idMembers")
+    cards = [{"id": c["id"], "titel": c["name"], "liste": board["listen"].get(c["idList"], "?"), "termin": bot.fmt_due(c.get("due")),
               "wer": [bot.PERSON_BY_TRELLO[m] for m in c.get("idMembers", []) if m in bot.PERSON_BY_TRELLO],
-              "notiz": (c.get("desc") or "")[:200]} for c in bot.board_cards() if bot.is_active(c)]
-    data = {"boards": [{k: b[k] for k in ("id", "name", "listen")} for b in boards()], "karten_auf_frannys_todos": cards[:MAX_CARDS]}
+              "notiz": (c.get("desc") or "")[:200]} for c in found if not c.get("dueComplete") and c["idList"] != done]
+    out = {"board": board["name"], "karten": cards[:MAX_CARDS]}
     if len(cards) > MAX_CARDS:
-        data["hinweis"] = f"{len(cards) - MAX_CARDS} weitere Karten sind hier nicht aufgefuehrt"
-    return json.dumps(data, ensure_ascii=False)
+        out["hinweis"] = f"{len(cards) - MAX_CARDS} weitere Karten sind hier nicht aufgefuehrt"
+    return out
+
+
+def read_board(extra=()):
+    """Alle Boards mit Listen, dazu die Karten von Franny's To-Do's und der angeforderten Boards."""
+    known = boards()
+    return json.dumps({"boards": [{k: b[k] for k in ("id", "name", "listen")} for b in known],
+                       "karten": [read_cards(b) for b in known if b["id"] == bot.TRELLO_BOARD or b["id"] in extra]},
+                      ensure_ascii=False)
 
 
 def to_utc(due):
@@ -200,13 +216,6 @@ def to_utc(due):
         return bot.utc_iso(bot.due_local(due))
     except (ValueError, TypeError):
         raise ToolError("termin ist ungueltig, bitte YYYY-MM-DDTHH:MM")
-
-
-def list_name(list_id):
-    lists = board_lists()
-    if list_id not in lists:
-        raise ToolError("Diese Liste gibt es auf dem Board nicht")
-    return lists[list_id]
 
 
 def plan_new(a):
@@ -255,9 +264,13 @@ def plan_forget(note_id):
 
 def plan_change(a):
     card_id = str(a.get("karte_id") or "")
-    card = next((c for c in bot.board_cards() if c["id"] == card_id), None)
-    if not card:
-        raise ToolError("Diese Karte gibt es auf dem Board nicht")
+    if not re.fullmatch(r"[0-9a-zA-Z]{1,32}", card_id):
+        raise ToolError("Diese Karte finde ich nicht")
+    card = bot.trello("GET", f"/cards/{card_id}", fields="name,idBoard,idList")
+    known = boards()
+    board = next((b for b in known if b["id"] == card.get("idBoard")), None)
+    if not board:
+        raise ToolError("Diese Karte liegt auf keinem Board, das du mir freigegeben hast")
     params, lines = {}, []
     if a.get("titel"):
         params["name"] = a["titel"]
@@ -266,15 +279,24 @@ def plan_change(a):
         params["due"] = to_utc(a["termin"])
         lines.append(f"Termin: {bot.fmt_due(params['due'])}")
     if a.get("erledigt") is True:
-        params.update(idList=bot.LIST_DONE, dueComplete="true", pos="top")
-        lines.append("Abhaken und nach ✅ Done verschieben")
+        params["dueComplete"] = "true"
+        done = done_list(board)
+        if done:
+            params.update(idList=done, pos="top")
+        lines.append(f"Abhaken und verschieben nach: {board['listen'].get(done, 'Done')}" if done else "Abhaken")
     elif a.get("liste_id"):
+        target = next((b for b in known if a["liste_id"] in b["listen"]), None)
+        if not target:
+            raise ToolError("Diese Liste sehe ich nicht")
         params["idList"] = a["liste_id"]
-        lines.append(f"Verschieben nach: {list_name(a['liste_id'])}")
+        if target["id"] != board["id"]:
+            params["idBoard"] = target["id"]
+            lines.append(f"Auf ein anderes Board: {target['name']}")
+        lines.append(f"Verschieben: {board['listen'].get(card['idList'], '?')} → {target['listen'][a['liste_id']]}")
     if not params:
         raise ToolError("Es wurde nichts angegeben, was sich aendern soll")
     return {"do": "PUT", "path": f"/cards/{card_id}", "params": params,
-            "text": f"✏️ Karte: {card['name']}\n    " + "\n    ".join(lines)}
+            "text": f"✏️ Karte: {card['name']}\n    Board: {board['name']}\n    " + "\n    ".join(lines)}
 
 
 # --- Sprache -> Text (Whisper, laeuft lokal: kostenlos, und nichts geht an Google) ------
@@ -335,16 +357,22 @@ def think(text):
     state = get_state()
     now = datetime.now(bot.TZ)
     day = ["Montag", "Dienstag", "Mittwoch", "Donnerstag", "Freitag", "Samstag", "Sonntag"][now.weekday()]
-    try:
-        board = read_board()
-    except (RuntimeError, requests.RequestException):
-        board = "Trello ist gerade nicht erreichbar. Sag das offen, falls es wichtig ist."
-    out = ask_claude("\n\n".join([
-        f"Jetzt ist {day}, {now:%d.%m.%Y, %H:%M} Uhr deutscher Zeit.",
-        f"<notizen>\n{json.dumps(state['notes'], ensure_ascii=False)}\n</notizen>",
-        f"<board>\n{board}\n</board>",
-        f"<bisheriges_gespraech>\n{json.dumps(state['history'], ensure_ascii=False)}\n</bisheriges_gespraech>",
-        f"Neue Nachricht von Sunny:\n{text}"]))
+    def ask(extra=()):
+        try:
+            board = read_board(extra)
+        except (RuntimeError, requests.RequestException):
+            board = "Trello ist gerade nicht erreichbar. Sag das offen, falls es wichtig ist."
+        return ask_claude("\n\n".join([
+            f"Jetzt ist {day}, {now:%d.%m.%Y, %H:%M} Uhr deutscher Zeit.",
+            f"<notizen>\n{json.dumps(state['notes'], ensure_ascii=False)}\n</notizen>",
+            f"<trello>\n{board}\n</trello>",
+            f"<bisheriges_gespraech>\n{json.dumps(state['history'], ensure_ascii=False)}\n</bisheriges_gespraech>",
+            *(["Die Karten der angeforderten Boards sind jetzt dabei. Antworte nun, boards_lesen bleibt leer."] if extra else []),
+            f"Neue Nachricht von Sunny:\n{text}"]))
+
+    out = ask()
+    if out.get("boards_lesen"):  # selten gebrauchte Boards nur bei Bedarf laden, das schont Sunnys Claude-Limit
+        out = ask(set(out["boards_lesen"]))
     plans, problems = [], []
     for build, items in ((plan_new, out.get("neue_karten")), (plan_change, out.get("aenderungen")),
                          (plan_forget, out.get("notizen_vergessen"))):
