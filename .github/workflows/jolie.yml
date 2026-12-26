@@ -1,0 +1,35 @@
+name: Jolie
+# Jolies eigener Telegram-Chat (nur Sunny). Laeuft wie der To-Do-Bot am Stueck, der stuendliche Start uebernimmt nahtlos.
+on:
+  schedule:
+    - cron: "37 * * * *"
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: jolie
+  cancel-in-progress: false
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -r requirements-jolie.txt
+      - run: npm install -g @anthropic-ai/claude-code@2.1.358
+      - run: python jolie_bot.py --minuten=335
+        env:
+          JOLIE_MODEL: sonnet
+          TIMEZONE: Europe/Berlin
+          GEMINI_MODEL: gemini-3.5-flash
+          TELEGRAM_TOKEN: ${{ secrets.JOLIE_TELEGRAM_TOKEN }}
+          TELEGRAM_USERS: ${{ secrets.TELEGRAM_USERS }}
+          TRELLO_KEY: ${{ secrets.TRELLO_KEY }}
+          TRELLO_TOKEN: ${{ secrets.TRELLO_TOKEN }}
+          GIST_TOKEN: ${{ secrets.GIST_TOKEN }}
+          TODO_GIST_ID: ${{ secrets.TODO_GIST_ID }}
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}

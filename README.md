@@ -59,6 +59,11 @@ Der Bot läuft durchgehend (je Lauf knapp 6 Stunden, danach übernimmt der näch
 und verschickt Erinnerungen auf ca. 1 Minute genau. Für öffentliche Repos kostet das bei GitHub nichts.
 Hinweis: GitHub pausiert geplante Workflows, wenn im Repo 60 Tage lang nichts passiert – dann unter *Actions* wieder aktivieren.
 
+### 4. Jolie (eigener Chat nur mit Sunny)
+`jolie_bot.py` ist ein zweiter, eigener Bot (Workflow *Jolie*). Er liest das Trello-Board, schlägt Änderungen mit Ja/Nein-Tasten vor
+und schickt Briefings um 8 und 16 Uhr. Zusätzliche Secrets: `JOLIE_TELEGRAM_TOKEN` (Token des Jolie-Bots) und
+`CLAUDE_CODE_OAUTH_TOKEN` (am Mac mit `claude setup-token` erzeugt, gilt ein Jahr, nutzt das Claude-Abo).
+
 ## Warum Telegram und nicht WhatsApp?
 WhatsApp erlaubt automatische Nachrichten nur über die *WhatsApp Business Cloud API* von Meta
 (Business-Konto, eigene Telefonnummer, genehmigte Nachrichtenvorlagen, ggf. Kosten pro Nachricht).
