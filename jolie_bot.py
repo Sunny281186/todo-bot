@@ -18,6 +18,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import traceback
 import uuid
 from datetime import datetime, timedelta
 
@@ -36,6 +37,7 @@ MAX_NOTES = 100
 MAX_PENDING = 20
 MAX_CARDS = 150  # so viele offene Karten bekommt Jolie zu sehen
 MORNING, AFTERNOON = 8, 16
+VOICE_WAIT = 30 * 60  # so lange (Sekunden) versucht Jolie eine Sprachnachricht erneut, wenn Google ausfaellt
 CATCH_UP = 3  # verpasstes Briefing wird bis zu 3 Stunden nachgeholt
 
 SYSTEM = """Du bist Jolie, Sunnys persoenliche Assistentin und rechte Hand. Ihr schreibt hier per Telegram, meist unterwegs.
@@ -117,7 +119,7 @@ def get_state():
             except InvalidToken:  # Bot-Token wurde gewechselt: alten Stand aufheben, neu anfangen
                 print("Gedaechtnis passt nicht zum Token, fange neu an.", flush=True)
                 patch_gist({f"jolie-alt-{int(time.time())}.enc": {"content": raw}})
-        for key, empty in (("history", []), ("notes", {}), ("pending", {}), ("sent", {})):
+        for key, empty in (("history", []), ("notes", {}), ("pending", {}), ("sent", {}), ("voices", [])):
             data.setdefault(key, empty)
         _state = data
     return _state
@@ -338,15 +340,62 @@ def handle(msg):
         send("Okay, frischer Start. Deine Notizen und offenen Freigaben habe ich noch.")
         return
     if voice:
-        requests.post(f"{bot.TG}/sendChatAction", json={"chat_id": SUNNY_ID, "action": "typing"}, timeout=30)
-        text = bot.transcribe(voice["file_id"], voice.get("mime_type")).strip()
-        if len(text) < 2 or bot.NOT_UNDERSTOOD in text:
-            send("🎤 Das habe ich nicht verstanden. Sprich es bitte nochmal ein oder tipp es kurz.")
-            return
-        send(f"🎤 Verstanden: {text}")
+        job = {"file_id": voice["file_id"], "mime": voice.get("mime_type"), "until": time.time() + VOICE_WAIT}
+        try:
+            handle_voice(job)
+        except requests.RequestException as e:
+            if not google_down(e):
+                raise
+            state["voices"].append(job)
+            save_state()
+            send("🎤 Deine Sprachnachricht ist da, aber Googles Spracherkennung ist gerade überlastet. "
+                 "Ich versuche es bis zu 30 Minuten lang immer wieder, du musst nichts tun. Eilig? Dann tipp es mir kurz.")
+        return
     if not text:
         send("Damit kann ich hier noch nichts anfangen. Schick mir bitte Text oder eine Sprachnachricht.")
         return
+    answer_text(text)
+
+
+def google_down(e):
+    """Voruebergehende Stoerung (ueberlastet, zu viele Anfragen, keine Verbindung) - ein neuer Versuch lohnt sich."""
+    code = e.response.status_code if getattr(e, "response", None) is not None else None
+    return code is None or code == 429 or code >= 500
+
+
+def handle_voice(job):
+    requests.post(f"{bot.TG}/sendChatAction", json={"chat_id": SUNNY_ID, "action": "typing"}, timeout=30)
+    text = bot.transcribe(job["file_id"], job["mime"]).strip()
+    if len(text) < 2 or bot.NOT_UNDERSTOOD in text:
+        send("🎤 Das habe ich nicht verstanden. Sprich es bitte nochmal ein oder tipp es kurz.")
+        return
+    send(f"🎤 Verstanden: {text}")
+    try:
+        answer_text(text)
+    except Exception as e:  # der Text ist da: nicht als Google-Stoerung behandeln und nicht erneut abtippen lassen
+        log_error(e)
+        send("⚠️ " + explain(e))
+
+
+def retry_voices():
+    """Versucht wartende Sprachnachrichten erneut, eine pro Runde (etwa jede Minute)."""
+    voices = get_state()["voices"]
+    if not voices:
+        return
+    job = voices[0]
+    try:
+        handle_voice(job)
+    except requests.RequestException as e:
+        if google_down(e) and time.time() < job["until"]:
+            return
+        log_error(e)
+        send("🎤 Eine Sprachnachricht von dir konnte ich leider nicht umwandeln. Schick sie bitte später nochmal oder tipp sie kurz.")
+    voices.remove(job)
+    save_state()
+
+
+def answer_text(text):
+    state = get_state()
     if len(state["pending"]) >= MAX_PENDING:
         send("Es warten schon sehr viele Vorschläge auf dich. Schau bitte erst mit /offen drüber.")
         return
@@ -459,6 +508,13 @@ def check_briefing(now=None):
 
 
 # --- Ablauf ---------------------------------------------------------------------------------
+def log_error(e):
+    """Nur Art und Stelle des Fehlers: das Protokoll ist oeffentlich."""
+    where = [f"{os.path.basename(f.filename)}:{f.lineno}" for f in traceback.extract_tb(e.__traceback__)
+             if os.path.basename(f.filename) in ("bot.py", "jolie_bot.py")]
+    print("Fehler:", type(e).__name__, "bei", " > ".join(where), flush=True)
+
+
 def explain(e):
     if isinstance(e, ClaudeError):
         return str(e)
@@ -495,16 +551,17 @@ def main():
                 elif u.get("message"):
                     handle(u["message"])
             except Exception as e:
-                print("Fehler:", type(e).__name__, flush=True)
+                log_error(e)
                 if mine:
                     try:
                         send("⚠️ " + explain(e))
                     except requests.RequestException:
                         pass
-        try:
-            check_briefing()
-        except Exception as e:
-            print("Briefing ging nicht:", type(e).__name__, flush=True)
+        for job in (retry_voices, check_briefing):
+            try:
+                job()
+            except Exception as e:
+                log_error(e)
     if offset is not None:  # Verarbeitetes bestaetigen, damit der naechste Lauf nichts doppelt macht
         requests.get(f"{bot.TG}/getUpdates", params={"timeout": 0, "offset": offset}, timeout=30)
     print("Zeit um, bis zum nächsten Lauf.", flush=True)
