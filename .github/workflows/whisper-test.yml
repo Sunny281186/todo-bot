@@ -1,0 +1,28 @@
+name: Whisper-Test
+on:
+  push:
+    branches: [claude/whisper-test]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      matrix:
+        model: [small, large-v3-turbo]
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: sudo apt-get install -y -q espeak-ng ffmpeg >/dev/null && pip install -q faster-whisper
+      - run: |
+          espeak-ng -v de -s 140 -w a.wav "Hallo Jolie, leg mir bitte eine Karte im Board Frannys To-Dos an. Ich muss am Dienstag um zehn Uhr den Zahnarzt anrufen, und Franz soll bis Freitag das Angebot für Markus schreiben."
+          ffmpeg -loglevel error -i a.wav -c:a libopus a.ogg
+          python - <<'PY'
+          import time
+          from faster_whisper import WhisperModel
+          t=time.time(); m=WhisperModel("${{ matrix.model }}",device="cpu",compute_type="int8"); print("Laden",round(time.time()-t,1))
+          for i in range(2):
+              t=time.time(); s,info=m.transcribe("a.ogg",language="de",vad_filter=True); x=" ".join(y.text for y in s); print(round(info.duration,1),"s Ton in",round(time.time()-t,1),"s:",x)
+          PY
