@@ -1,17 +1,19 @@
 #!/usr/bin/env python3
-"""To-Do-Bot: Telegram (Text oder Sprachnachricht) -> eigene To-Do-App + Erinnerungen.
+"""To-Do-Bot: Telegram-Gruppe (Text oder Sprachnachricht) -> Trello-Karten + Erinnerungen per Telegram.
 
-Ablauf: Nachricht kommt an -> bei Sprache wird sie in Text umgewandelt (Google Gemini)
--> Claude sortiert in To-Dos + passende Kategorie + Datum -> To-Dos landen in der App.
-Die App (Ordner docs/) und der Bot teilen sich eine geheime GitHub-Gist-Datei (todos.json).
-Faellige Erinnerungen schickt der Bot als Telegram-Nachricht mit Tasten (Erledigt / Spaeter).
-Keine Schluessel im Code: alles kommt aus Umgebungsvariablen (.env lokal, Variablen in der Cloud).
+Ablauf: Nachricht kommt in der Gruppe an -> bei Sprache wird sie in Text umgewandelt (Google Gemini)
+-> Claude sortiert in To-Dos + Termin + Erinnerung -> jedes To-Do wird eine Karte in der Trello-Liste
+"💡 To-Do's Franny", mit dem Absender (Sunny oder Franz) als Verantwortlichem.
+Erinnerungen und Abend-Check liest der Bot aus dem Board und schickt sie in die Gruppe
+(Tasten: Erledigt / spaeter erinnern). "Erledigt" hakt die Karte ab und verschiebt sie nach "✅ Done".
+Der Bot merkt sich nur, wann er schon erinnert hat (geheime Gist-Datei bot.json).
+Die eigene To-Do-App (Ordner docs/) bleibt bestehen, wird vom Bot aber weder gelesen noch beschrieben.
+Keine Schluessel im Code: alles kommt aus Umgebungsvariablen (.env lokal, Secrets in der Cloud).
 """
 import base64
 import json
 import os
 import re
-import secrets
 import sys
 import time
 from datetime import datetime, timedelta
@@ -21,44 +23,110 @@ import requests
 
 # --- Einstellungen (aus Umgebungsvariablen) ---------------------------------
 TG_TOKEN = os.environ.get("TELEGRAM_TOKEN", "")
-TG_CHAT = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
+TG_CHAT = os.environ.get("TELEGRAM_CHAT_ID", "").strip()  # Chat-ID der Gruppe (eine negative Zahl)
+TG_USERS_RAW = os.environ.get("TELEGRAM_USERS", "")  # "123456=sunny,789012=franz"
 GIST_TOKEN = os.environ.get("GIST_TOKEN", "")
 GIST_ID = os.environ.get("TODO_GIST_ID", "").strip()
 ANTHROPIC_KEY = os.environ.get("ANTHROPIC_API_KEY", "")
 GEMINI_KEY = os.environ.get("GEMINI_API_KEY", "")
 GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "")  # bevorzugtes Modell, sonst automatisch das neueste Flash-Modell
 MODEL = os.environ.get("CLAUDE_MODEL", "claude-haiku-4-5-20251001")
-TZ = ZoneInfo(os.environ.get("TIMEZONE", "Europe/Vienna"))  # Ersatz, bis die App ihre Zeitzone gemeldet hat
+TZ = ZoneInfo(os.environ.get("TIMEZONE", "Europe/Vienna"))
+
+TRELLO_KEY = os.environ.get("TRELLO_KEY", "")
+TRELLO_TOKEN = os.environ.get("TRELLO_TOKEN", "")
+TRELLO_BOARD = os.environ.get("TRELLO_BOARD", "650afb3aff362a82a66495ce")  # Franny's To-Do's
+LIST_NEW = os.environ.get("TRELLO_LIST_NEU", "650afb53504a3c905fc814b3")  # 💡 To-Do's Franny
+LIST_DONE = os.environ.get("TRELLO_LIST_DONE", "651d04cc32f597be1586459f")  # ✅ Done
 
 TG = f"https://api.telegram.org/bot{TG_TOKEN}"
 GH = "https://api.github.com"
-FILE = "todos.json"  # schreibt nur die App
-BOT_FILE = "todos-bot.json"  # schreibt nur der Bot - so ueberschreibt keiner die Aenderungen des anderen
-STATE_FILE = "bot.json"  # merkt sich z. B., ob der Abend-Check heute schon raus ist (die App fasst ihn nicht an)
-EVENING = int(os.environ.get("EVENING_HOUR", "19"))  # Abend-Erinnerung um 19 Uhr (Ortszeit)
+TR = "https://api.trello.com/1"
+STATE_FILE = "bot.json"  # Gist-Datei des Bots: wann schon erinnert wurde, Abend-Check von heute
 
-# Gleiche Kategorien wie in der App (docs/app.js)
-CATEGORIES = [
-    {"id": "sunny", "name": "Sunny", "emoji": "🎀", "area": "Privat"},
-    {"id": "franny", "name": "Franny", "emoji": "🩷", "area": "Privat"},
-    {"id": "slb", "name": "School-Life-Balance", "emoji": "🎓", "area": "Business"},
-    {"id": "miller", "name": "Michelle Miller", "emoji": "🏚️", "area": "Business"},
-    {"id": "wagner", "name": "Markus Wagner", "emoji": "🏡", "area": "Business"},
-    {"id": "falk", "name": "Stefan Falk", "emoji": "🌐", "area": "Business"},
-]
-CAT = {c["id"]: c for c in CATEGORIES}
+EVENING = int(os.environ.get("EVENING_HOUR", "18"))  # Abend-Check (und "am Vorabend") um 18 Uhr Ortszeit
+SNOOZE_AFTERNOON = 15  # Taste "Heute 15 Uhr"
+SNOOZE_EVENING = 17  # Taste "Heute 17 Uhr"
+SNOOZE_MORNING = 8  # Taste "Morgen 8 Uhr"
+MAX_LINES = 15  # so viele Zeilen pro Abschnitt, sonst "... und X weitere"
+
+# Wer ist wer: Trello-Mitglieds-ID (aus dem Board). Die Telegram-IDs kommen aus TELEGRAM_USERS.
+PEOPLE = {
+    "sunny": {"name": "Sunny", "emoji": "🎀", "trello": "63d7ed7a59d9b8ad83c2ba01"},
+    "franz": {"name": "Franz", "emoji": "🧢", "trello": "6511a40805ea1bb6b2b2fd46"},
+}
+PERSON_BY_TRELLO = {p["trello"]: k for k, p in PEOPLE.items()}
 
 
-def cat_label(cat_id):
-    c = CAT.get(cat_id)
-    return f"{c['emoji']} {c['name']}" if c else "📥 Eingang"
+def parse_users(raw):
+    """'123=sunny,456=franz' -> {'123': 'sunny', '456': 'franz'}"""
+    out = {}
+    for part in raw.replace(";", ",").split(","):
+        tg_id, _, who = part.strip().partition("=")
+        if tg_id.strip() and who.strip().lower() in PEOPLE:
+            out[tg_id.strip()] = who.strip().lower()
+    return out
+
+
+TG_USERS = parse_users(TG_USERS_RAW)
+
+
+# --- Zeit ----------------------------------------------------------------------
+def utc_iso(dt):
+    return dt.astimezone(ZoneInfo("UTC")).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+
+
+def parse_iso(s):
+    return datetime.fromisoformat(s.replace("Z", "+00:00"))
+
+
+def due_local(due):
+    """'YYYY-MM-DD' (ganztags = 09:00) oder 'YYYY-MM-DDTHH:MM' -> datetime in TZ."""
+    if len(due) == 10:
+        due += "T09:00"
+    return datetime.fromisoformat(due).replace(tzinfo=TZ)
+
+
+def fmt_due(due):
+    return f"{parse_iso(due).astimezone(TZ):%d.%m. %H:%M}" if due else ""
+
+
+def remind_at_of(due, remind):
+    """remind = Minuten vor dem Termin oder 'abend' (= am Vorabend um EVENING Uhr). Ohne Angabe: zum Termin."""
+    if not due:
+        return None
+    d = due_local(due)
+    if remind == "abend":
+        return utc_iso((d - timedelta(days=1)).replace(hour=EVENING, minute=0, second=0, microsecond=0))
+    return utc_iso(d - timedelta(minutes=int(remind or 0)))
+
+
+def snooze_time(code, now):
+    """Ziel der Tasten: '1h', 'nm' (heute 15 Uhr), 'ab' (heute 17 Uhr), 'mo' (morgen 8 Uhr). Schon vorbei = naechster Tag."""
+    if code == "mo":
+        return (now + timedelta(days=1)).replace(hour=SNOOZE_MORNING, minute=0, second=0, microsecond=0)
+    hour = {"nm": SNOOZE_AFTERNOON, "ab": SNOOZE_EVENING}.get(code)
+    if hour is None:
+        return now + timedelta(hours=1)
+    t = now.replace(hour=hour, minute=0, second=0, microsecond=0)
+    return t if t > now else t + timedelta(days=1)
+
+
+def snooze_text(when, now):
+    if when.date() == now.date():
+        return f"heute um {when:%H:%M} Uhr"
+    if when.date() == (now + timedelta(days=1)).date():
+        return f"morgen um {when:%H:%M} Uhr"
+    return f"am {when:%d.%m. um %H:%M} Uhr"
 
 
 # --- Telegram ----------------------------------------------------------------
-def tg_send(chat_id, text, buttons=None):
+def tg_send(chat_id, text, buttons=None, reply_to=None):
     body = {"chat_id": chat_id, "text": text}
     if buttons:
         body["reply_markup"] = {"inline_keyboard": buttons}
+    if reply_to:
+        body["reply_parameters"] = {"message_id": reply_to, "allow_sending_without_reply": True}
     res = requests.post(f"{TG}/sendMessage", json=body, timeout=30).json()
     if not res.get("ok"):
         print("Telegram hat die Antwort abgelehnt:", res.get("description"), flush=True)
@@ -70,98 +138,59 @@ def tg_edit(chat_id, message_id, text):
                   json={"chat_id": chat_id, "message_id": message_id, "text": text}, timeout=30)
 
 
-# --- Speicher (geheime Gist) ---------------------------------------------------
-def read_file(files, name):
-    f = files.get(name)
-    if not f:
-        return {}
-    content = f["content"] if not f.get("truncated") else requests.get(f["raw_url"], timeout=30).text
-    return json.loads(content or "{}")
+# --- Trello --------------------------------------------------------------------
+def trello(method, path, **params):
+    """Ruft Trello auf. Zugang per Header (nicht in der URL), Fehlertexte ohne Schluessel."""
+    headers = {"Authorization": f'OAuth oauth_consumer_key="{TRELLO_KEY}", oauth_token="{TRELLO_TOKEN}"'}
+    r = requests.request(method, f"{TR}{path}", headers=headers, params=params, timeout=30)
+    if not r.ok:
+        raise RuntimeError(f"Trello {method} {path}: HTTP {r.status_code} {r.text[:200]}")
+    return r.json()
 
 
-def merge(*lists):
-    """Pro To-Do gewinnt die neuere Aenderung; Geloeschtes bleibt 30 Tage als Markierung."""
-    newest = {}
-    for todos in lists:
-        for t in todos:
-            if t["id"] not in newest or t.get("updated", 0) > newest[t["id"]].get("updated", 0):
-                newest[t["id"]] = t
-    month = now_ms() - 30 * 86400000
-    return [t for t in newest.values() if not (t.get("deleted") and t.get("updated", 0) < month)]
+def board_cards():
+    return trello("GET", f"/boards/{TRELLO_BOARD}/cards", filter="open",
+                  fields="name,desc,due,dueComplete,idList,idMembers,shortUrl")
 
 
-def load(name=FILE):
-    """To-Dos = Datei der App + Datei des Bots zusammengefuehrt. Andere Dateien (z. B. bot.json) einzeln."""
-    r = requests.get(f"{GH}/gists/{GIST_ID}", headers=gh_headers(), timeout=30)
-    r.raise_for_status()
-    files = r.json()["files"]
-    if name != FILE:
-        return read_file(files, name)
-    app, mine = read_file(files, FILE), read_file(files, BOT_FILE)
-    return {"version": 1, "tz": app.get("tz"), "todos": merge(app.get("todos", []), mine.get("todos", []))}
+def is_active(card):
+    return not card.get("dueComplete") and card.get("idList") != LIST_DONE
 
 
-def use_tz(data):
-    """Die App traegt ein, in welcher Zeitzone Sunny gerade ist (z. B. auf Reisen) - die gilt dann auch hier."""
-    global TZ
-    try:
-        TZ = ZoneInfo(data.get("tz") or TZ.key)
-    except Exception:
-        pass
-    return data
+def who(card):
+    ps = [PEOPLE[PERSON_BY_TRELLO[m]] for m in card.get("idMembers", []) if m in PERSON_BY_TRELLO]
+    return " ".join(f"{p['emoji']} {p['name']}" for p in ps) or "👤 niemand"
 
 
-def save(data, name=FILE):
-    if name == FILE:
-        name = BOT_FILE  # die Datei der App fasst der Bot nie an
-    r = requests.patch(f"{GH}/gists/{GIST_ID}", headers=gh_headers(), timeout=30,
-                       json={"files": {name: {"content": json.dumps(data, ensure_ascii=False, indent=1)}}})
-    r.raise_for_status()
+def who_emoji(card):
+    return "".join(PEOPLE[PERSON_BY_TRELLO[m]]["emoji"] for m in card.get("idMembers", []) if m in PERSON_BY_TRELLO) or "👤"
+
+
+# --- Gedaechtnis des Bots (geheime Gist-Datei bot.json) ------------------------
+_state = None
 
 
 def gh_headers():
     return {"Authorization": f"Bearer {GIST_TOKEN}", "Accept": "application/vnd.github+json"}
 
 
-def now_ms():
-    return int(time.time() * 1000)
+def get_state():
+    """Wird einmal geladen und dann im Speicher gehalten - nur dieser eine Bot schreibt die Datei."""
+    global _state
+    if _state is None:
+        r = requests.get(f"{GH}/gists/{GIST_ID}", headers=gh_headers(), timeout=30)
+        r.raise_for_status()
+        f = r.json()["files"].get(STATE_FILE)
+        content = (f["content"] if not f.get("truncated") else requests.get(f["raw_url"], timeout=30).text) if f else ""
+        _state = json.loads(content or "{}")
+        _state.setdefault("cards", {})
+    return _state
 
 
-def utc_iso(dt):
-    return dt.astimezone(ZoneInfo("UTC")).strftime("%Y-%m-%dT%H:%M:%S.000Z")
-
-
-def due_local(due):
-    """'YYYY-MM-DD' (ganztags = 09:00) oder 'YYYY-MM-DDTHH:MM' -> datetime in TZ."""
-    if len(due) == 10:
-        due += "T09:00"
-    return datetime.fromisoformat(due).replace(tzinfo=TZ)
-
-
-def fmt_due(due):
-    if not due:
-        return ""
-    d = due_local(due)
-    return f"{d:%d.%m.}" if len(due) == 10 else f"{d:%d.%m. %H:%M}"
-
-
-def remind_at_of(due, remind):
-    """remind = Minuten vor dem Termin oder 'abend' (= am Vorabend um 19 Uhr)."""
-    if not due or remind is None:
-        return None
-    if remind == "abend":
-        eve = due_local(due) - timedelta(days=1)
-        return utc_iso(eve.replace(hour=EVENING, minute=0, second=0, microsecond=0))
-    return utc_iso(due_local(due) - timedelta(minutes=int(remind)))
-
-
-def new_todo(title, cat, due=None, remind=None, notes=""):
-    remind_at = remind_at_of(due, remind)
-    return {
-        "id": secrets.token_hex(5), "title": title, "cat": cat, "notes": notes,
-        "due": due, "remind": remind if due else None, "remindAt": remind_at, "reminded": False,
-        "status": "new", "done": False, "created": now_ms(), "updated": now_ms(),
-    }
+def save_state():
+    r = requests.patch(f"{GH}/gists/{GIST_ID}", headers=gh_headers(), timeout=30,
+                       json={"files": {STATE_FILE: {"content": json.dumps(_state, ensure_ascii=False, indent=1)}}})
+    r.raise_for_status()
 
 
 # --- Sprache -> Text (Gemini) --------------------------------------------------
@@ -230,28 +259,25 @@ def transcribe(file_id, mime=None):
 # --- Text -> To-Dos (Claude) ---------------------------------------------------
 def sort_todos(text):
     now = datetime.now(TZ)
-    cats = "\n".join(f"  {c['id']} = {c['emoji']} {c['name']} ({c['area']})" for c in CATEGORIES)
     system = (
-        "Du sortierst gesprochene oder getippte To-Dos fuer Sunny in ihre To-Do-App.\n"
+        "Du sortierst gesprochene oder getippte To-Dos fuer Sunny und Franz, die eine gemeinsame Gruppe nutzen.\n"
         f"Heute ist {now:%A, %d.%m.%Y}, {now:%H:%M} Uhr (Zeitzone {TZ.key}).\n"
-        "Kategorien (id = Bedeutung):\n" + cats + "\n"
         "Regeln:\n"
+        "- Nur echte Aufgaben anlegen. Smalltalk, Fragen, Reaktionen ('ok', 'danke', 'haha') und Gespraeche "
+        "zwischen den beiden sind KEINE To-Dos: dann ist die Liste leer.\n"
         "- Mehrere To-Dos in einer Nachricht = mehrere To-Dos.\n"
-        "- title kurz und konkret, mit Verb am Anfang, Sprache wie Sunny sie sagt (Deutsch).\n"
-        "- cat: die id der Kategorie, die Sunny nennt oder die eindeutig passt "
-        "(z. B. 'Schule', 'SLB' = slb; 'Michelle' = miller; 'Markus' = wagner; 'Stefan' = falk; 'Franny' = franny; "
-        "'privat', 'fuer mich' = sunny). Ist es unklar, setze cat auf null.\n"
+        "- title kurz und konkret, mit Verb am Anfang, Sprache wie der Absender sie sagt (Deutsch).\n"
         "- due: nur wenn ein Termin genannt wird, als ISO-Zeit lokal (YYYY-MM-DDTHH:MM). Ohne Uhrzeit 09:00. "
         "'morgen', 'Freitag' usw. ab heute ausrechnen. Sonst null.\n"
         "- remind: Minuten VOR dem Termin, zu denen erinnert werden soll (z. B. 'eine Stunde vorher' = 60, "
-        "'am Vortag' = 1440), oder \"abend\" fuer 'am Vorabend' / 'abends vorher' (= Vortag 19 Uhr). "
+        "'am Vortag' = 1440), oder \"abend\" fuer 'am Vorabend' / 'abends vorher'. "
         "Bei Termin ohne Angabe 0 (= zum Termin). Ohne Termin null.\n"
         "- notes: nur Zusatzdetails, die nicht in den Titel passen, sonst leer.\n"
         "- Erfinde nichts."
     )
     tool = {
         "name": "todos_anlegen",
-        "description": "Legt die erkannten To-Dos in der App an.",
+        "description": "Legt die erkannten To-Dos an. Leere Liste, wenn die Nachricht kein To-Do enthaelt.",
         "input_schema": {
             "type": "object",
             "properties": {
@@ -261,12 +287,11 @@ def sort_todos(text):
                         "type": "object",
                         "properties": {
                             "title": {"type": "string"},
-                            "cat": {"type": ["string", "null"], "enum": [c["id"] for c in CATEGORIES] + [None]},
                             "due": {"type": ["string", "null"]},
                             "remind": {"type": ["integer", "string", "null"]},
                             "notes": {"type": "string"},
                         },
-                        "required": ["title", "cat", "due", "remind"],
+                        "required": ["title", "due", "remind"],
                     },
                 }
             },
@@ -293,78 +318,107 @@ def sort_todos(text):
     return []
 
 
-def cat_buttons():
-    rows = [[{"text": f"{c['emoji']} {c['name']}", "callback_data": "C:" + c["id"]}] for c in CATEGORIES]
-    return rows
-
-
-def open_list(data):
-    todos = [t for t in data["todos"] if not t.get("done") and not t.get("deleted")]
-    if not todos:
+# --- Nachrichten -----------------------------------------------------------------
+def open_list():
+    cards = [c for c in board_cards() if is_active(c) and (c.get("due") or c["idList"] == LIST_NEW)]
+    if not cards:
         return "🎉 Nichts offen!"
     out = []
-    for cat_id in [c["id"] for c in CATEGORIES] + [None]:
-        mine = sorted((t for t in todos if t.get("cat") == cat_id), key=lambda t: t.get("due") or "9999")
-        if mine:
-            out.append(cat_label(cat_id))
-            out += [f"  • {t['title']}" + (f" ⏰ {fmt_due(t['due'])}" if t.get("due") else "") for t in mine]
+    for key in list(PEOPLE) + [None]:
+        mine = [c for c in cards if (PERSON_BY_TRELLO.get((c.get("idMembers") or [None])[0]) == key)]
+        if not mine:
+            continue
+        out.append(f"{PEOPLE[key]['emoji']} {PEOPLE[key]['name']}" if key else "👤 Ohne Verantwortlichen")
+        mine.sort(key=lambda c: c.get("due") or "9999")
+        out += [f"  • {c['name']}" + (f" ⏰ {fmt_due(c['due'])}" if c.get("due") else "") for c in mine[:MAX_LINES]]
+        if len(mine) > MAX_LINES:
+            out.append(f"  … und {len(mine) - MAX_LINES} weitere")
     return "\n".join(out)
 
 
 def handle(msg):
     chat_id = str(msg["chat"]["id"])
+    sender = msg.get("from") or {}
+    if sender.get("is_bot"):
+        return
+    uid = str(sender.get("id", ""))
+    text = (msg.get("text") or "").strip()
+    cmd = text.split()[0].split("@")[0].lower() if text.startswith("/") else ""
+
+    if cmd == "/id":  # Hilfe bei der Einrichtung: zeigt die Zahlen, die in die Secrets gehoeren
+        tg_send(chat_id, f"Deine Telegram-ID: {uid}\nChat-ID: {chat_id}", reply_to=msg.get("message_id"))
+        return
     if not TG_CHAT:
-        tg_send(chat_id, f"Hallo! Deine Chat-ID ist {chat_id}. Trage sie als TELEGRAM_CHAT_ID ein, dann bin ich nur für dich da.")
+        tg_send(chat_id, f"Hallo! Die Chat-ID dieser Gruppe ist {chat_id}. Trage sie als TELEGRAM_CHAT_ID ein.")
         return
     if chat_id != TG_CHAT:
-        return  # Fremde werden ignoriert
+        return  # Fremde Chats werden ignoriert
+    person = TG_USERS.get(uid)
+    if not person:
+        if cmd:
+            tg_send(chat_id, f"Dich kenne ich noch nicht. Deine Telegram-ID ist {uid} - sie muss in TELEGRAM_USERS stehen.")
+        return  # Unbekannte schreiben keine Karten
 
-    text = (msg.get("text") or "").strip()
-    print("Nachricht erhalten:", "Sprache" if (msg.get("voice") or msg.get("audio")) else "Text", flush=True)
-    if text.startswith("/start") or text.startswith("/hilfe"):
-        tg_send(chat_id, "Schick mir deine To-Dos als Text oder Sprachnachricht und sag dazu, wohin sie sollen "
-                         "(z. B. 'Angebot für Markus schreiben, bis Freitag 14 Uhr, eine Stunde vorher erinnern'). "
-                         "/offen zeigt alles, was noch offen ist.")
+    print("Nachricht erhalten:", person, "-", "Sprache" if (msg.get("voice") or msg.get("audio")) else "Text", flush=True)
+    reply_to = msg.get("message_id")
+    if cmd in ("/start", "/hilfe"):
+        tg_send(chat_id, "Schickt mir eure To-Dos als Text oder Sprachnachricht (z. B. 'Angebot schreiben, bis Freitag "
+                         "14 Uhr, eine Stunde vorher erinnern'). Ich lege eine Karte in Trello an und trage den Absender "
+                         "als Verantwortlichen ein. /offen zeigt alles, was noch offen ist.")
         return
-    if text.startswith("/offen") or text.startswith("/listen"):
-        tg_send(chat_id, open_list(load()))
+    if cmd in ("/offen", "/listen"):
+        tg_send(chat_id, open_list())
         return
 
     voice = msg.get("voice") or msg.get("audio")
     if voice:
         text = transcribe(voice["file_id"], voice.get("mime_type"))
-        if len(text) < 3 or text.strip(" .!?").lower() in ("", "unknown", "unbekannt"):
+        if len(text) < 3 or text.strip(" .!?").lower() in ("", "unknown", "unbekannt", NOT_UNDERSTOOD.lower()):
             tg_send(chat_id, "🎤 Ich konnte die Sprachnachricht leider nicht verstehen. "
-                             "Sprich sie bitte nochmal ein oder schreib mir das To-Do.")
+                             "Sprich sie bitte nochmal ein oder schreib mir das To-Do.", reply_to=reply_to)
             return
-        tg_send(chat_id, f"🎤 Verstanden: {text}")
-    if not text:
+        tg_send(chat_id, f"🎤 Verstanden: {text}", reply_to=reply_to)
+    if not text or cmd:
         return
 
-    data = use_tz(load())
     found = sort_todos(text)
-    for t in found:  # nur gueltige Erinnerungen uebernehmen
-        if t.get("remind") not in (None, "abend") and not isinstance(t.get("remind"), int):
-            t["remind"] = 0
     if not found:
-        tg_send(chat_id, "Ich habe kein To-Do erkannt. Sag es mir bitte nochmal anders.")
+        print("Kein To-Do erkannt - bleibe still.", flush=True)  # in der Gruppe wird auch normal geredet
         return
-    todos = [new_todo(t["title"], t.get("cat") if t.get("cat") in CAT else None,
-                      t.get("due"), t.get("remind"), t.get("notes") or "") for t in found]
-    data["todos"] += todos
+    state = get_state()  # vorher laden: scheitert das, wird noch keine Karte angelegt
     lines = []
-    for t in todos:
-        due = f" (⏰ {fmt_due(t['due'])})" if t.get("due") else ""
-        lines.append(f"✅ {t['title']}{due}\n    → {cat_label(t['cat'])}")
-    pending = [t for t in todos if not t["cat"]]
-    if pending:
-        lines.append("\n❓ Wohin gehört das, was im Eingang gelandet ist?")
-        sent = tg_send(chat_id, "\n".join(lines), cat_buttons())
-        for t in pending:  # damit der Tastendruck spaeter genau diese To-Dos findet
-            t["tgmsg"] = sent.get("result", {}).get("message_id")
-    else:
-        tg_send(chat_id, "\n".join(lines))
-    save(data)
+    for t in found:
+        remind = t.get("remind")
+        if remind not in (None, "abend") and not isinstance(remind, int):
+            remind = 0
+        due = t.get("due") or None
+        try:
+            due_utc = utc_iso(due_local(due)) if due else None
+        except ValueError:
+            due_utc = due = None  # unbrauchbares Datum: Karte ohne Termin
+        card = trello("POST", "/cards", idList=LIST_NEW, name=t["title"], pos="bottom",
+                      idMembers=PEOPLE[person]["trello"], **({"due": due_utc} if due_utc else {}),
+                      **({"desc": t["notes"]} if t.get("notes") else {}))
+        if card.get("due"):
+            state["cards"][card["id"]] = {"due": card["due"], "remindAt": remind_at_of(due, remind), "reminded": False}
+        lines.append(f"✅ {t['title']}" + (f" (⏰ {fmt_due(card['due'])})" if card.get("due") else "")
+                     + f"\n    → {PEOPLE[person]['emoji']} {PEOPLE[person]['name']} · 💡 To-Do's Franny")
+    try:
+        save_state()
+    except Exception as e:  # Karten sind angelegt; ohne Gedaechtnis erinnert der Bot dann zum Termin
+        print("Gedaechtnis konnte nicht gespeichert werden:", repr(e), flush=True)
+    tg_send(chat_id, "\n".join(lines), reply_to=reply_to)
+
+
+def reminder_buttons(card_id, now):
+    later = [{"text": "😴 1 Std", "callback_data": f"S:{card_id}:1h"}]
+    if now.hour < SNOOZE_AFTERNOON:
+        later.append({"text": f"🌤️ Heute {SNOOZE_AFTERNOON} Uhr", "callback_data": f"S:{card_id}:nm"})
+    if now.hour < SNOOZE_EVENING:
+        later.append({"text": f"🌆 Heute {SNOOZE_EVENING} Uhr", "callback_data": f"S:{card_id}:ab"})
+    return [[{"text": "✅ Erledigt", "callback_data": f"D:{card_id}"}],
+            later,
+            [{"text": f"🌅 Morgen {SNOOZE_MORNING} Uhr", "callback_data": f"S:{card_id}:mo"}]]
 
 
 def handle_callback(cb):
@@ -373,99 +427,110 @@ def handle_callback(cb):
     if chat_id != TG_CHAT:
         return
     requests.post(f"{TG}/answerCallbackQuery", json={"callback_query_id": cb["id"]}, timeout=30)
+    if str(cb["from"]["id"]) not in TG_USERS:
+        return
     kind, _, arg = cb["data"].partition(":")
-    data = use_tz(load())
-    by_id = {t["id"]: t for t in data["todos"]}
+    state = get_state()
 
-    if kind == "C":  # Kategorie fuer die offenen To-Dos dieser Nachricht
-        todos = [t for t in data["todos"] if t.get("tgmsg") == msg["message_id"] and not t.get("cat")]
-        for t in todos:
-            t["cat"], t["updated"] = arg, now_ms()
-            t.pop("tgmsg", None)
-        if todos:
-            save(data)
-        tg_edit(chat_id, msg["message_id"],
-                "\n".join(f"✅ {t['title']}\n    → {cat_label(arg)}" for t in todos) or "Schon erledigt 👍")
-    elif kind == "D":  # Erledigt
-        t = by_id.get(arg)
-        if t:
-            t["done"], t["status"], t["updated"] = True, "done", now_ms()
-            save(data)
-        tg_edit(chat_id, msg["message_id"], f"✅ Erledigt: {t['title']}" if t else "Nicht mehr gefunden.")
-    elif kind == "S":  # Spaeter nochmal erinnern: S:<id>:<minuten>
-        tid, _, minutes = arg.partition(":")
-        t = by_id.get(tid)
-        if t:
-            later = datetime.now(TZ) + timedelta(minutes=int(minutes or 60))
-            t["remindAt"], t["reminded"], t["updated"] = utc_iso(later), False, now_ms()
-            save(data)
-            tg_edit(chat_id, msg["message_id"], f"😴 {t['title']}\nIch erinnere dich um {later:%H:%M} Uhr wieder.")
+    if kind == "D":  # Erledigt: abhaken und nach "✅ Done" verschieben
+        try:
+            card = trello("PUT", f"/cards/{arg}", idList=LIST_DONE, dueComplete="true", pos="top")
+        except RuntimeError as e:
+            print("Erledigt ging nicht:", e, flush=True)
+            tg_edit(chat_id, msg["message_id"], "Diese Karte finde ich nicht mehr in Trello.")
+            return
+        state["cards"].pop(arg, None)
+        save_state()
+        tg_edit(chat_id, msg["message_id"], f"✅ Erledigt: {card['name']}\n    → ✅ Done")
+    elif kind == "S":  # Spaeter nochmal erinnern: S:<kartenid>:<code>
+        card_id, _, code = arg.partition(":")
+        try:
+            card = trello("GET", f"/cards/{card_id}", fields="name,due")
+        except RuntimeError as e:
+            print("Spaeter ging nicht:", e, flush=True)
+            tg_edit(chat_id, msg["message_id"], "Diese Karte finde ich nicht mehr in Trello.")
+            return
+        now = datetime.now(TZ)
+        when = snooze_time(code, now)
+        state["cards"][card_id] = {"due": card.get("due"), "remindAt": utc_iso(when), "reminded": False}
+        save_state()
+        tg_edit(chat_id, msg["message_id"], f"😴 {card['name']}\nIch erinnere euch {snooze_text(when, now)} wieder.")
 
 
+# --- Erinnerungen und Abend-Check ------------------------------------------------
 def check_reminders():
-    """Schickt alle faelligen Erinnerungen per Telegram und merkt sich, dass sie raus sind."""
+    """Schickt alle faelligen Erinnerungen in die Gruppe und merkt sich, dass sie raus sind."""
     if not TG_CHAT:
         return
-    data = use_tz(load())
+    state = get_state()
     now = datetime.now(ZoneInfo("UTC"))
+    cards = {c["id"]: c for c in board_cards() if is_active(c) and c.get("due")}
     changed = False
-    for t in data["todos"]:
-        if t.get("done") or t.get("deleted") or t.get("reminded") or not t.get("remindAt"):
+    for card_id, c in cards.items():
+        entry = state["cards"].get(card_id)
+        due = parse_iso(c["due"])
+        if entry is None or not entry.get("due") or parse_iso(entry["due"]) != due:
+            # von Hand in Trello angelegt oder Termin dort geaendert: neu, Erinnerung zum Termin
+            # (liegt der Termin schon laenger zurueck, wird nicht mehr nachtraeglich erinnert)
+            entry = state["cards"][card_id] = {"due": c["due"], "remindAt": c["due"],
+                                               "reminded": due < now - timedelta(minutes=30)}
+            changed = True
+        if entry.get("reminded") or not entry.get("remindAt") or parse_iso(entry["remindAt"]) > now:
             continue
-        if datetime.fromisoformat(t["remindAt"].replace("Z", "+00:00")) > now:
-            continue
-        text = f"🔔 {t['title']}\n{cat_label(t.get('cat'))}"
-        if t.get("due"):
-            text += f"\n⏰ {fmt_due(t['due'])}"
-        if t.get("notes"):
-            text += f"\n📝 {t['notes']}"
-        tg_send(TG_CHAT, text, [
-            [{"text": "✅ Erledigt", "callback_data": f"D:{t['id']}"}],
-            [{"text": "😴 1 Std", "callback_data": f"S:{t['id']}:60"},
-             {"text": "😴 Morgen", "callback_data": f"S:{t['id']}:1440"}],
-        ])
-        t["reminded"], t["updated"] = True, now_ms()
+        text = f"🔔 {c['name']}\n{who(c)}\n⏰ {fmt_due(c['due'])}"
+        if c.get("desc"):
+            text += f"\n📝 {c['desc'][:300]}"
+        text += f"\n🔗 {c['shortUrl']}"
+        res = tg_send(TG_CHAT, text, reminder_buttons(card_id, datetime.now(TZ)))
+        if res.get("ok"):  # nur als erinnert merken, wenn die Nachricht wirklich raus ist
+            entry["reminded"] = True
+            changed = True
+    for card_id in [k for k in state["cards"] if k not in cards]:  # erledigte/geloeschte Karten vergessen
+        del state["cards"][card_id]
         changed = True
     if changed:
-        save(data)
+        save_state()
 
 
 def evening_check():
-    """Jeden Abend ab 19 Uhr einmal: Was ist ueberfaellig, was steht heute noch und morgen an?"""
+    """Jeden Abend ab 18 Uhr einmal: Was ist ueberfaellig, was steht heute noch und morgen an?"""
     if not TG_CHAT:
         return
-    data = use_tz(load())
     now = datetime.now(TZ)
     if now.hour < EVENING:
         return
-    state = load(STATE_FILE)
+    state = get_state()
     today = f"{now:%Y-%m-%d}"
     if state.get("evening") == today:
         return
-    tomorrow = f"{now + timedelta(days=1):%Y-%m-%d}"
-    todos = [t for t in data["todos"] if not t.get("done") and not t.get("deleted") and t.get("due")]
+    tomorrow = (now + timedelta(days=1)).date()
+    cards = sorted((c for c in board_cards() if is_active(c) and c.get("due")), key=lambda c: c["due"])
+    when = lambda c: parse_iso(c["due"]).astimezone(TZ)  # noqa: E731
     groups = [
-        ("⚠️ Überfällig", [t for t in todos if t["due"][:10] < today]),
-        ("📌 Heute noch", [t for t in todos if t["due"][:10] == today and due_local(t["due"]) > now]),
-        ("🌅 Morgen", [t for t in todos if t["due"][:10] == tomorrow]),
+        ("⚠️ Überfällig", [c for c in cards if when(c) < now]),
+        ("📌 Heute noch", [c for c in cards if when(c) >= now and when(c).date() == now.date()]),
+        ("🌅 Morgen", [c for c in cards if when(c).date() == tomorrow]),
     ]
-    lines = ["🌙 Dein Abend-Check"]
+    lines = ["🌙 Euer Abend-Check"]
     for label, items in groups:
         if items:
             lines.append(f"\n{label}")
-            lines += [f"  • {CAT.get(t.get('cat'), {}).get('emoji', '📥')} {t['title']}"
-                      + (f" ⏰ {due_local(t['due']):%H:%M}" if len(t["due"]) > 10 else "")
-                      for t in sorted(items, key=lambda t: t["due"])]
+            lines += [f"  • {who_emoji(c)} {c['name']} ⏰ {when(c):%H:%M}" if label != groups[0][0]
+                      else f"  • {who_emoji(c)} {c['name']} ⏰ {when(c):%d.%m. %H:%M}" for c in items[:MAX_LINES]]
+            if len(items) > MAX_LINES:
+                lines.append(f"  … und {len(items) - MAX_LINES} weitere")
     if len(lines) == 1:
-        lines.append("Morgen steht nichts Festes an. Schönen Abend! ✨")
-    tg_send(TG_CHAT, "\n".join(lines))
-    state["evening"] = today
-    save(state, STATE_FILE)
+        lines.append("Heute und morgen steht nichts Festes an. Schönen Abend! ✨")
+    res = tg_send(TG_CHAT, "\n".join(lines))
+    if res.get("ok"):
+        state["evening"] = today
+        save_state()
 
 
 def main():
     missing = [k for k, v in {"TELEGRAM_TOKEN": TG_TOKEN, "GIST_TOKEN": GIST_TOKEN, "TODO_GIST_ID": GIST_ID,
-                              "ANTHROPIC_API_KEY": ANTHROPIC_KEY, "GEMINI_API_KEY": GEMINI_KEY}.items() if not v]
+                              "ANTHROPIC_API_KEY": ANTHROPIC_KEY, "GEMINI_API_KEY": GEMINI_KEY,
+                              "TRELLO_KEY": TRELLO_KEY, "TRELLO_TOKEN": TRELLO_TOKEN}.items() if not v]
     if missing:
         sys.exit("Fehlt: " + ", ".join(missing))
     once = "--once" in sys.argv  # offene Nachrichten abarbeiten, Erinnerungen schicken, beenden
@@ -473,6 +538,7 @@ def main():
     minutes = next((int(a.split("=", 1)[1]) for a in sys.argv if a.startswith("--minuten=")), 0)
     deadline = time.time() + minutes * 60 if minutes else None
     print("To-Do-Bot läuft." + (f" (für {minutes} Minuten)" if minutes else ""), flush=True)
+    print("Bekannte Personen:", ", ".join(sorted(set(TG_USERS.values()))) or "keine - /id in der Gruppe schicken", flush=True)
     offset = None
     while True:
         if deadline and time.time() > deadline:
