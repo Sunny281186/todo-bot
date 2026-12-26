@@ -312,7 +312,7 @@ def handle(msg):
         send("Hey Sunny! 🎀 Ich bin's, Jolie.\n\nSprich mir einfach rein oder schreib mir.\n\n"
              "• Ich lese euer Trello-Board und bereite Karten vor\n• Geändert wird erst, wenn du ✅ Ja tippst\n"
              "• Um 8 und 16 Uhr kommt dein Briefing\n\n"
-             "/briefing: jetzt ein Briefing\n/offen: was auf dein Ja wartet\n/notizen: was ich mir gemerkt habe\n/neu: unser Gespräch vergessen")
+             "/briefing: jetzt ein Briefing\n/offen: was auf dein Ja wartet\n/notizen: was ich mir gemerkt habe\n/boards: welche Trello-Boards ich sehe\n/neu: unser Gespräch vergessen")
         return
     if cmd == "/briefing":
         send(briefing(datetime.now(bot.TZ)))
@@ -326,6 +326,11 @@ def handle(msg):
     if cmd == "/notizen":
         send("📝 Das habe ich mir gemerkt:\n" + "\n".join(f"• {n['text']}" for n in state["notes"].values())
              if state["notes"] else "Ich habe mir noch nichts gemerkt.")
+        return
+    if cmd == "/boards":  # zeigt, welche Boards der Trello-Zugang ueberhaupt sieht
+        boards = bot.trello("GET", "/members/me/boards", filter="open", fields="name")
+        send("🗂 Diese Boards sieht mein Trello-Zugang:\n" + "\n".join(
+            f"• {b['name']}" + (" (damit arbeite ich)" if b["id"] == bot.TRELLO_BOARD else "") for b in boards))
         return
     if cmd == "/neu":
         state["history"] = []
